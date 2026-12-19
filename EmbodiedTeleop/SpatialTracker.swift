@@ -8,6 +8,7 @@ final class SpatialTracker: NSObject, ARSessionDelegate {
     private var session: ARSession?
     private var requested = false
     private var latest: CameraPose?
+    var onPose: ((CameraPose) -> Void)?
     var onStatus: ((String, Bool) -> Void)?
     var current: CameraPose? {
         guard let pose = latest, CACurrentMediaTime() - pose.time < 0.12 else { return nil }
@@ -74,7 +75,16 @@ final class SpatialTracker: NSObject, ARSessionDelegate {
                 return
             }
         }
-        latest = CameraPose(time: frame.timestamp, position: p, forward: f)
+        let right = SIMD3(Double(m.0.x), Double(m.0.y), Double(m.0.z))
+        let up = SIMD3(Double(m.1.x), Double(m.1.y), Double(m.1.z))
+        guard simd_length(right).isFinite, simd_length(up).isFinite else {
+            lost("相机姿态异常")
+            return
+        }
+        let rotation = simd_double3x3(columns: (right, up, -f))
+        let pose = CameraPose(time: frame.timestamp, position: p, forward: f, rotation: rotation)
+        latest = pose
+        onPose?(pose)
         onStatus?("定位正常", true)
     }
 

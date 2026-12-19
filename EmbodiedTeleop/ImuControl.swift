@@ -59,7 +59,7 @@ struct AttitudeTrajectory {
     init(_ start: [Double]) { output = Q.normalize(start) }
 
     mutating func advance(phone: [Double], reference: [Double], base: [Double],
-                          gain: Double, locks: Int, elapsed: Double) {
+                          gain: Double, locks: Int, elapsed: Double, maxSpeed: Double = 1.2, maxAccel: Double = 6) {
         let dt = min(max(elapsed, 0), 0.04)
         let delta = Q.imuBaseDeltaQuat(qPhone0: reference, qPhoneCur: phone)
         var rv = Q.rotVec(delta)
@@ -67,12 +67,48 @@ struct AttitudeTrajectory {
         let target = Q.mul(Q.exp(limited(rv, 1.4)), base)
         let error = rotationError(target, output)
         let distance = Q.norm(error)
-        let accel = 6.0
-        let speed = min(1.2, sqrt(2 * accel * distance + pow(accel * dt, 2)) - accel * dt)
+        let accel = min(6.0, maxAccel)
+        let speed = min(1.2, maxSpeed, sqrt(2 * accel * distance + pow(accel * dt, 2)) - accel * dt)
         let desired = limited(error.map { $0 * 20 }, max(0, speed))
         let change = limited(zip(desired, velocity).map { $0.0 - $0.1 }, accel * dt)
         velocity = zip(velocity, change).map { $0.0 + $0.1 }
         if distance < 1e-7 && Q.norm(velocity) < 1e-7 { return }
         output = Q.mul(Q.exp(velocity.map { $0 * dt }), output)
+    }
+}
+
+// Calibration tolerates normal handheld tremor independently of the output lock.
+struct CalibrationWindow {
+    private var start: Double?
+    private var reference = QuatMath.identity
+    private var last = -1.0
+    private var samples: [[Double]] = []
+    var ready: Bool {
+        guard let start = start else { return false }
+        return samples.count >= 6 && last - start >= 0.16
+    }
+
+    mutating func push(_ q: [Double], time: Double, speed: Double, acceleration: Double) {
+        if time <= last || time - last > 0.12 || QuatMath.norm(rotationError(q, reference)) > 0.01 {
+            self = CalibrationWindow()
+        }
+        guard speed < 0.10, acceleration < 0.07 else {
+            self = CalibrationWindow()
+            return
+        }
+        if start == nil { start = time; reference = q }
+        last = time
+        samples.append(q)
+        if samples.count > 16 { samples.removeFirst() }
+    }
+
+    var mean: [Double]? {
+        guard ready else { return nil }
+        var result = samples[0]
+        for (i, q) in samples.enumerated().dropFirst() {
+            let step = rotationError(q, result).map { $0 / Double(i + 1) }
+            result = QuatMath.mul(QuatMath.exp(step), result)
+        }
+        return result
     }
 }

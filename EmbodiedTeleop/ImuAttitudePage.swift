@@ -35,23 +35,21 @@ struct ImuAttitudePage: View {
             HStack(spacing: 10) {
                 // MARK: 左侧 3D 姿态可视化
                 VStack(spacing: 3) {
-                    HStack(spacing: 5) {
-                        Button(vm.spatialEnabled ? "6D 跟随 ✓" : "开启 6D") {
-                            vm.setSpatial(!vm.spatialEnabled)
-                        }
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(vm.spatialEnabled ? teal : blue)
-                        .padding(6)
-                        .background(blue.opacity(0.08))
-                        .cornerRadius(6)
-                        .disabled(vm.imuSyncActive || vm.calibBusy)
-                        Spacer(minLength: 2)
-                        Text(vm.spatialEnabled ? vm.trackingStatus : "仅姿态")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(muted)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.75)
+                    Picker("跟随模式", selection: Binding(
+                        get: { vm.spatialEnabled },
+                        set: { vm.setSpatial($0) })) {
+                        Text("仅旋转").tag(false)
+                        Text("6D 平移＋旋转").tag(true)
                     }
+                    .pickerStyle(.segmented)
+                    .disabled(vm.imuSyncActive || vm.calibBusy)
+                    Text(vm.imuSyncActive && vm.spatialEnabled ? vm.translationReadout :
+                            (vm.spatialEnabled ? vm.trackingStatus + (vm.pivot == nil ? " · 未补偿" : " · 已补偿") + "\n" + vm.feedbackText : "XYZ 平移未启用"))
+                        .monospacedDigit()
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.7)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(vm.spatialEnabled ? teal : orange)
                     AttitudeCubeView(quat: visual.quat)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Text(vm.settling ? "稳住手机…" : (vm.clutch ? "保持中 · 松开接管" : "按住离合"))
@@ -79,7 +77,7 @@ struct ImuAttitudePage: View {
                             .disabled(vm.imuSyncActive)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(ink)
-                        Text(vm.imuSyncActive ? "实时控制: 开" : "实时控制: 关")
+                        Text(vm.imuSyncActive ? (vm.spatialEnabled ? (vm.fastTranslation ? "6D 快速" : "6D 标准") : "仅旋转中") : "跟随关闭")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundColor(vm.imuSyncActive ? teal : muted)
                             .padding(.horizontal, 6)
@@ -119,25 +117,27 @@ struct ImuAttitudePage: View {
 
                     HStack(spacing: 7) {
                         Button(action: { vm.calibrateAttitude() }) {
-                            Text(vm.calibBusy ? "校准中…" : (vm.imuCalibrated ? "重新校准姿态" : "姿态校准"))
+                            Text(vm.imuSyncActive ? "请先停止跟随" : (vm.calibBusy ? "校准中…" : (vm.imuCalibrated ? "重新校准姿态" : "姿态校准")))
                                 .font(.system(size: 12, weight: .bold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, compact ? 7 : 9)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .background(Color(red: 1.0, green: 0.96, blue: 0.90))
                         .overlay(RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color(red: 0.99, green: 0.73, blue: 0.45), lineWidth: 1))
+                            .stroke(Color(red: 0.99, green: 0.73, blue: 0.45), lineWidth: 1).allowsHitTesting(false))
                         .foregroundColor(Color(red: 0.60, green: 0.20, blue: 0.07))
                         .cornerRadius(10)
-                        .disabled(vm.imuSyncActive || vm.calibBusy || !vm.connected || !vm.imuAvailable)
-                        .opacity((vm.connected && vm.imuAvailable && !vm.calibBusy) ? 1.0 : 0.5)
+                        .disabled(vm.imuSyncActive || vm.calibBusy)
+                        .opacity(vm.imuSyncActive || vm.calibBusy ? 0.55 : 1.0)
 
                         Button(action: { vm.toggleImuSync() }) {
-                            Text(vm.imuSyncActive ? "停止跟随" : (vm.spatialEnabled ? "开始六自由度跟随" : "开启实时姿态控制"))
+                            Text(vm.imuSyncActive ? "停止跟随" : (vm.spatialEnabled ? "开始六自由度跟随" : "开启仅旋转跟随"))
                                 .font(.system(size: 12, weight: .bold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, compact ? 7 : 9)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .background(vm.imuSyncActive
@@ -177,7 +177,13 @@ struct ImuAttitudePage: View {
         .sheet(isPresented: $settings) {
             NavigationStack {
                 Form {
+                    if vm.spatialEnabled { pivotSection }
                     Section("平移 · 锁定后该轴不发送速度") {
+                        Picker("平移响应", selection: $vm.fastTranslation) {
+                            Text("标准档").tag(false)
+                            Text("快速档").tag(true)
+                        }.pickerStyle(.segmented)
+                        Text("快速档缩短起步与换向延迟，平移比例单独设置。").font(.caption)
                         Picker("平移比例", selection: $vm.translationGain) {
                             Text("平移 ×0.25").tag(0.25)
                             Text("×0.5").tag(0.5)
@@ -195,12 +201,41 @@ struct ImuAttitudePage: View {
                     }.disabled(vm.imuSyncActive)
                     Section("本地采样 · 最多 6000 帧") {
                         Button(vm.recording ? "停止记录" : "开始新记录") { vm.toggleRecording() }
-                        if let url = vm.recordURL { ShareLink(item: url) }
+                        if let url = vm.recordURL { ShareLink("导出 IMU CSV", item: url) }
+                        if let url = vm.actionRecordURL { ShareLink("导出动作 JSONL", item: url) }
                     }
                 }
                 .navigationTitle("姿态设置")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { settings = false } }
+                .toolbar { Button(vm.pivotBusy ? "取消并关闭" : "完成") { settings = false } }
+                .onDisappear { if vm.pivotBusy { vm.cancelPivotFit() } }
+            }
+        }
+    }
+
+    private var pivotSection: some View {
+        Section("手腕旋转中心 · 仅本次 6D 模式有效") {
+            if vm.pivotBusy {
+                Text(vm.pivotPrompt).bold()
+                ProgressView(value: Double(8 - vm.pivotSeconds), total: 8)
+                Button("取消标定 · 剩余 \(vm.pivotSeconds) 秒") { vm.cancelPivotFit() }
+            } else {
+                if !vm.pivotPrompt.isEmpty { Text(vm.pivotPrompt).bold() }
+                if vm.canSetPivot {
+                    Text("手腕支稳，保持握姿。按提示左右转动、上下俯仰，不要平移手机。换手或换握姿后请重标。")
+                        .font(.caption)
+                    Button(vm.pivot == nil ? "开始标定 · 8 秒" : "重新标定 · 8 秒") { vm.startPivotFit() }
+                    if vm.pivot != nil {
+                        HStack {
+                            Text(vm.pivotPreview).monospacedDigit()
+                            Spacer()
+                            Button("预览归零") { vm.resetPivotPreview() }
+                        }
+                        Button("关闭补偿", role: .destructive) { vm.clearPivot() }
+                    }
+                } else {
+                    Text("结束遥操作并等待夹爪和姿态校准完成后可标定。")
+                }
             }
         }
     }
@@ -222,10 +257,16 @@ struct ImuAttitudePage: View {
     }
 
     private var statusHint: String {
+        if vm.calibBusy { return vm.calibrationHint }
+        if !vm.connected { return "相机定位与 PC 连接独立，请先在顶栏连接 PC 服务" }
+        if !vm.imuAvailable { return "IMU 不可用，请检查运动权限" }
+        if let issue = vm.spatialBlock { return issue }
         if !vm.lastError.isEmpty { return vm.lastError }
         if vm.spatialEnabled {
             if vm.clutch { return "平移和旋转已暂停 · 松开后稳住手机，等待重新接管" }
-            if !vm.imuSyncActive { return "后置相机朝前 · 定位正常后校准，先开始遥操作，再开启跟随" }
+            if vm.translationLocks == 7 { return "XYZ 已全部锁定，请在调参中解锁平移轴" }
+            if vm.imuCalibrated && !vm.imuSyncActive { return "位置和姿态已就绪 · 点「开始六自由度跟随」" }
+            if !vm.imuSyncActive { return "按姿态校准后稳住手机 · 相机定位可在校准后完成" }
             return String(format: "误差 %.1f mm · 末端 XYZ  %.0f  %.0f  %.0f mm",
                           vm.trackingErrorMM, vm.eePosBase[0] * 1000, vm.eePosBase[1] * 1000, vm.eePosBase[2] * 1000)
         }

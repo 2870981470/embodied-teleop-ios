@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 let filter = MotionFilter()
 let origin = QuatMath.identity
@@ -111,8 +112,12 @@ for degree in 0..<360 {
             let lin = TeleopMath.combine(left: pad, rightSigned: TeleopMath.shapeLinear(auxiliary))
             let ang = TeleopMath.attitudeWithRoll(pitchYaw: angles, rollRaw: auxiliary)
             for vector in [lin.vLinNorm, ang] {
-                let fine = TeleopMath.manualOutput(vector, precision: true)
-                precondition(TeleopMath.manualOutput(vector, precision: false) == vector)
+                let fine = TeleopMath.manualOutput(vector, gear: .fine)
+                precondition(TeleopMath.manualOutput(vector, gear: .standard) == vector)
+                let fast = TeleopMath.manualOutput(vector, gear: .fast)
+                precondition(QuatMath.norm(fast) <= 1.00000001)
+                precondition(QuatMath.norm(fast) + 1e-10 >= QuatMath.norm(vector))
+                precondition(QuatMath.norm(QuatMath.cross(fast, vector)) < 1e-10)
                 precondition(QuatMath.norm(fine) <= 0.35000001)
                 precondition(QuatMath.norm(QuatMath.cross(fine, vector)) < 1e-10)
             }
@@ -140,3 +145,124 @@ precondition(detents.update(x: 0.02, y: 0.4) == nil)
 precondition(detents.end() == .center)
 precondition(detents.end() == nil)
 print("Haptic event checks passed")
+
+// 40 mm/s out, pause, reverse, stop. Include a one-tick feedback lag.
+for fast in [false, true] {
+for direction in axes {
+    var follow = SpatialControl(camera, robot: .zero, speedLimit: 0.08, fast: fast)!
+    var actual = SIMD3<Double>.zero
+    var measured = actual
+    var sum = 0.0
+    for i in 0..<240 {
+        let t = Double(i) / 30
+        let position = direction * (0.04 * max(0, min(t, 2, 5 - t)))
+        let frame = CameraPose(time: t, position: position, forward: camera.forward)
+        let cmd = follow.command(frame, actual: measured, gain: 1, elapsed: dt)!
+        measured = actual
+        actual += SIMD3(cmd[0], cmd[1], cmd[2]) * (0.08 * dt)
+        let e = position - actual
+        if i < 150 { sum += sqrt(e.x * e.x + e.y * e.y + e.z * e.z) }
+    }
+    precondition(sum / 150 < 0.004)
+    precondition(abs(actual.x) + abs(actual.y) + abs(actual.z) < 0.002)
+}
+}
+print("Spatial reversal checks passed")
+
+var calibration = CalibrationWindow()
+calibration.push(origin, time: 1, speed: 0.6, acceleration: 0.1)
+precondition(!calibration.ready)
+for i in 1...20 {
+    let sample = i % 2 == 0 ? origin : origin.map { -$0 }
+    calibration.push(sample, time: 1 + Double(i) / 100, speed: 0.03, acceleration: 0.01)
+    if i < 16 { precondition(!calibration.ready) }
+}
+precondition(calibration.ready)
+precondition(QuatMath.norm(rotationError(calibration.mean!, origin)) < 1e-7)
+calibration.push(turn, time: 1.21, speed: 0, acceleration: 0)
+precondition(!calibration.ready)
+calibration.push(turn, time: 1.5, speed: 0, acceleration: 0)
+precondition(!calibration.ready)
+print("Calibration checks passed")
+
+// Synthetic pivot, with different calibration and test motions.
+func checkWristPivot() throws {
+    let lever = SIMD3(0.08, -0.03, 0.14)
+    let center = SIMD3(0.33, 0.10, -0.25)
+    func pose(_ i: Int, _ axis: SIMD3<Double>, _ angle: Double,
+              _ translation: SIMD3<Double> = .zero) -> CameraPose {
+        let r = simd_double3x3(simd_quatd(angle: angle, axis: axis))
+        return CameraPose(time: Double(i) / 30, position: center + translation - r * lever,
+                          forward: -r.columns.2, rotation: r)
+    }
+    let x = SIMD3(1.0, 0.0, 0.0)
+    let y = SIMD3(0.0, 1.0, 0.0)
+    let frames = (0..<180).map { i in
+        pose(i, i < 90 ? y : x, 0.44 * sin(Double(i) * Double.pi / 45))
+    }
+    let fit = try WristPivot.fit(frames)
+    precondition(simd_distance(fit.lever, lever) < 1e-8)
+    precondition((try? WristPivot.fit(Array(frames.prefix(90)))) == nil)
+    var bad = frames
+    bad[40] = pose(40, y, 0, SIMD3(0.05, 0, 0))
+    precondition((try? WristPivot.fit(bad)) == nil)
+    let start = pose(0, x, 0)
+    var ctrl = SpatialControl(start, robot: .zero, speedLimit: 0.08, pivot: fit)!
+    for i in 1...90 {
+        let sample = pose(i, simd_normalize(x + y), 0.6 * sin(Double(i) / 15))
+        let cmd = ctrl.command(sample, actual: .zero, gain: 1, elapsed: 1.0 / 30)
+        precondition(cmd == [0.0, 0.0, 0.0])
+        precondition(simd_length(ctrl.input) < 1e-8)
+    }
+    for angle in [0.0, 0.4] {
+        let moved = pose(91, y, angle, SIMD3(-0.01, 0.02, -0.03))
+        var mixed = SpatialControl(start, robot: .zero, speedLimit: 0.08, pivot: fit)!
+        let cmd = mixed.command(moved, actual: .zero, gain: 1, elapsed: 1.0 / 30)!
+        precondition(simd_distance(mixed.input, SIMD3(0.03, 0.01, 0.02)) < 1e-8)
+        precondition(cmd.allSatisfy { $0 > 0 })
+        var direct = SpatialControl(start, robot: .zero, speedLimit: 0.08, pivot: fit)!
+        let v = direct.command(moved, actual: .zero, gain: 1, elapsed: 1.0 / 30, generatePose: true)!
+        for i in 0..<3 {
+            precondition(abs(direct.positionGoal[i] - v[i] * 0.08 / 30) < 1e-9)
+        }
+    }
+}
+try checkWristPivot()
+print("Wrist pivot checks passed")
+
+
+func checkDirectActions() {
+    let cfg: [String: Any] = ["vel_frame": "base", "v_max": 0.08, "w_max": 1.2,
+                              "accel_lin": 0.6, "accel_ang": 3.0]
+    let limits = ActionLimits(config: cfg)!
+    let p = [0.3, 0.1, 0.4]
+    let q = QuatMath.exp([0.3, 0, 0])
+    let actual = EndEffectorPose(position: p, quaternion: q)
+    let zero = [0.0, 0.0, 0.0]
+    var engine = ActionEngine(limits: limits)
+    let turn = [0.0, 0.0, 1.0]
+    for i in 0...5 {
+        let measured = i == 0 ? actual : EndEffectorPose(position: [0.301, 0.1, 0.4], quaternion: q)
+        let packet = engine.generate(mode: .pose, time: Double(i) / 30, actual: measured,
+            linear: zero, angular: turn, orientation: nil, position: nil, gripper: 0.5, lockXYZ: true)!
+        precondition((packet["position"] as? [Double]) == p)
+        if i > 0 { precondition(rotationError(packet["quaternion"] as! [Double], q)[2] > 0) }
+    }
+    engine.reset()
+    let goal = QuatMath.mul(QuatMath.exp([0, 0, 0.2]), q)
+    let delta = engine.generate(mode: .delta, time: 1, actual: actual, linear: zero, angular: zero,
+        orientation: goal, position: [0.31, 0.1, 0.4], gripper: 0.7, lockXYZ: false)!
+    precondition((delta["reference"] as? [Double]) == p + q)
+    let a = delta["action"] as! [Double]
+    precondition(a.count == 7 && abs(a[0] - 0.01) < 1e-9 && abs(a[5] - 0.2) < 1e-9 && a[6] == 0.7)
+    engine.reset()
+    for t in [0.0, 0.03, 0.3] {
+        let packet = engine.generate(mode: .twist, time: t, actual: actual, linear: [1, 0, 0],
+            angular: zero, orientation: nil, position: nil, gripper: 0, lockXYZ: false)
+        if t == 0.3 { precondition(packet == nil); continue }
+        let v = packet!["linear"] as! [Double]
+        precondition(abs(v[0] - 0.6 * t) < 1e-9)
+    }
+}
+checkDirectActions()
+print("Direct action checks passed")

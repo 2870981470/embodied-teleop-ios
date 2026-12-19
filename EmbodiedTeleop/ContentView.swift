@@ -218,15 +218,22 @@ struct ContentView: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.65)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(action: vm.togglePrecision) {
-                    Text(vm.precision ? "精细 · 35%" : "标准 · 100%")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(vm.precision ? teal : blue)
+                Menu {
+                    Picker("手动档位", selection: Binding(
+                        get: { vm.manualGear },
+                        set: { vm.setManualGear($0) })) {
+                        ForEach(ManualGear.allCases, id: \.self) { gear in
+                            Text(gear.rawValue).tag(gear)
+                        }
+                    }
+                } label: {
+                    Text(vm.manualGear.rawValue + "档 ▾")
+                        .font(.system(size: 12, weight: .bold))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(vm.manualGear == .fast ? orange : (vm.manualGear == .fine ? teal : blue))
                         .foregroundColor(.white)
                         .cornerRadius(9)
                 }
-                .buttonStyle(.plain)
                 .disabled(vm.manualTouching || layout.editing)
                 .accessibilityHint("松开所有摇杆后切换手动速度")
             }
@@ -507,11 +514,28 @@ struct ContentView: View {
                     .cornerRadius(6)
             }
             .disabled(vm.manualTouching || vm.imuSyncActive)
-            Text("死区 12% · 单轴区 ±5° · 松开摇杆后可切换标准 / 精细档")
-                .font(.system(size: 9.5))
-                .foregroundColor(muted)
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
+            Menu {
+                Picker("动作输出", selection: Binding(get: { vm.actionMode }, set: { vm.chooseAction($0) })) {
+                    ForEach(ActionMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            } label: {
+                Text("动作 · " + vm.actionMode.title + " ▾")
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 26)
+                    .background(teal.opacity(0.1))
+                    .cornerRadius(6)
+            }
+            .disabled(!vm.canChangeAction)
+            if vm.lastError.isEmpty {
+                Text(vm.actionPreview.isEmpty ? "结束遥操作后可更换动作格式" : "XYZ  " + vm.actionPreview)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
             if !vm.lastError.isEmpty {
                 Text(vm.lastError)
                     .font(.system(size: 9.5, weight: .semibold))

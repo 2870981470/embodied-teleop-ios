@@ -1,5 +1,10 @@
 import Foundation
 
+enum ManualGear: String, CaseIterable {
+    case fine = "精细", standard = "标准", fast = "快速"
+}
+
+
 /// 标准档平移映射与 PC 端 app/teleop/weights.py 保持一致。
 ///
 /// - 左盘：XY 平面连续映射，上 = +X，下 = -X，左 = -Y，右 = +Y，
@@ -101,13 +106,17 @@ enum TeleopMath {
         return [0, pad.direction[0] * pad.magnitude, pad.direction[1] * pad.magnitude]
     }
 
-    // Apply precision after combining all three axes so simultaneous inputs
+    // Apply response curves after combining all three axes so simultaneous inputs
     // cannot exceed the mode limit or alter the requested direction.
-    static func manualOutput(_ vector: [Double], precision: Bool) -> [Double] {
+    static func manualOutput(_ vector: [Double], gear: ManualGear) -> [Double] {
         guard vector.count == 3, vector.allSatisfy({ $0.isFinite }) else { return [0, 0, 0] }
-        guard precision else { return vector }
         let n = min(1, sqrt(vector.reduce(0.0) { $0 + $1 * $1 }))
-        let gain = 0.35 * (0.45 + 0.55 * n)
+        let gain: Double
+        switch gear {
+        case .fine: gain = 0.35 * (0.45 + 0.55 * n)
+        case .standard: return vector
+        case .fast: gain = 1 + 0.72 * (1 - n)
+        }
         return vector.map { $0 * gain }
     }
 

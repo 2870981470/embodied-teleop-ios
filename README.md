@@ -8,6 +8,28 @@ SwiftUI iOS App：横屏布局、XY 平面大左盘（±Y 对调 + 单轴 ±5° 
 - macOS + Xcode 15+，以及自己的签名 Team
 - PC 与 iPhone 连接同一个 Wi-Fi / 局域网
 
+## 手机直出动作 v1
+
+更新并重启 PC 服务，用 XcodeGen 重新生成工程后安装新版 App。主界面底部「动作」可在开始遥操作前选格式。默认绝对位姿，摇杆与 6D 共用该设置。需要旧服务时手动选择「旧版兼容」。下文的 teleop_twist 说明仅适用于旧版兼容模式。
+
+手机用基座系实测末端作为起点，在本地生成目标。摇杆只转姿态时固定起始 XYZ，切换到纯旋转时重新取当时的位置。6D 用 ARKit 位移和姿态轨迹生成目标，仍需正常定位和校准。PC 接收动作后执行跟踪、限速、工作空间检查、逆解和关节下发。脚本或其他接收端可复用 app/teleop/action.py 的 decode_action，另需自行实现会话、反馈时效和执行保护。
+
+通过现有 /ws 发送 teleop_begin，带 version=3、唯一 session_id 和 action_mode。收到 teleop_ack 后核对 ok、action_version=1、action_mode 和 config 中的基座系及限速。每帧回传最近一次 state 的 feedback_mono 原值，不能用手机时间替换。state 还需包含 connected、ee_pos_base、ee_quat_base 和 target_gripper。下例仅展示格式，时间和会话值为占位数据。
+
+~~~json
+{"type":"robot_action","version":1,"session_id":"demo","seq":42,"ts_ms":1700000000000,"frame":"base","mode":"eef_pose","deadman":true,"feedback_mono":1234.56,"lock_xyz":true,"position":[0.32,0.0,0.25],"quaternion":[1,0,0,0],"gripper":0.8}
+~~~
+
+| 格式 | 动作字段 | 含义 |
+| --- | --- | --- |
+| eef_pose | position[3], quaternion[4], gripper | 米、单位四元数 wxyz、夹爪目标 0 到 1 |
+| eef_delta | reference[7], action[7] | 参考实测 XYZ + wxyz，动作是 dx dy dz（米）、旋转向量 rx ry rz（弧度）、绝对夹爪目标。目标旋转为 exp(r) 左乘参考旋转，每包独立解析 |
+| eef_twist | linear[3], angular[3], gripper | 基座系 m/s、rad/s 和夹爪目标 |
+
+约 30 Hz，seq 递增。按键另发 gripper_cmd，允许静止时单独操作。松手或离合发送 deadman=false，保留包头和模式，可省略动作和回读。回读超过 200 ms 失效，命令另受 command_timeout_s 限制。结束发送同一会话的 teleop_end。直接动作要求 vel_frame=base。
+
+在 IMU 姿态设置里开始本地记录，停止后可分别分享 CSV 和动作 JSONL。任一记录达到 6000 帧自动停止。JSONL 每行是提交给 WebSocket 的 robot_action 或 gripper_cmd，包含停止帧，未包含被覆盖的待发包。它记录手机请求，无法证明机械臂已执行。分析时按 type 和 deadman 筛选，勿直接重放过期会话。
+
 ## 连接方式与数据协议（客户端适配）
 
 ### 1. 连接与传输
@@ -404,7 +426,7 @@ git config --global user.email "你的邮箱"
 在 Mac 的 ios/EmbodiedTeleop 目录运行以下命令。第二次执行可选，使用导出的文件回放滤波器，前 100 帧用于预热。
 
 ```sh
-swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift EmbodiedTeleop/SpatialControl.swift EmbodiedTeleop/TeleopModels.swift EmbodiedTeleop/JoystickMapping.swift EmbodiedTeleop/TeleopHaptics.swift Tests/main.swift -o /tmp/imu-check
+swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift EmbodiedTeleop/SpatialControl.swift EmbodiedTeleop/TeleopModels.swift EmbodiedTeleop/JoystickMapping.swift EmbodiedTeleop/ActionEngine.swift EmbodiedTeleop/TeleopHaptics.swift Tests/main.swift -o /tmp/imu-check
 /tmp/imu-check
 /tmp/imu-check capture.csv
 ```
@@ -413,12 +435,12 @@ swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift EmbodiedTel
 
 同步更新 PC 服务与 iOS 应用。PC 使用基座系 vel_frame=base，校准回包提供 vel_frame 和 v_max。旧服务可继续使用纯姿态模式。用 XcodeGen 重新生成工程以纳入新增 Swift 文件。需要支持 ARKit 世界跟踪的真机和相机权限。
 
-1. 在 IMU 页点「开启 6D」，允许使用后置相机。保持环境明亮、纹理清晰，缓慢扫视至定位正常。相机图像仅由本机 ARKit 使用。
+1. 在 IMU 页选择「6D 平移＋旋转」，允许使用后置相机。保持环境明亮、纹理清晰，缓慢扫视至定位正常。相机图像仅由本机 ARKit 使用。
 2. 让后置相机水平朝向机械臂基座 +X，左侧对应 +Y，向上对应 +Z。在「调参 / 记录」选择平移比例，默认 0.5。平移和旋转可以分别锁定 X、Y、Z。平移锁定会将该轴速度指令置零，旋转锁定作用于相对旋转向量。
-3. 稳住手机并校准，开始遥操作，再点「开始六自由度跟随」。启用时以当前位姿为起点。先在仿真中以小幅慢动作逐轴验证。手机根据 ARKit 相机位移和末端回读生成 v_lin_norm，同时发送 CoreMotion 姿态目标 q_target。PC 继续执行速度限制、IK 和工作空间检查。
+3. 点「姿态校准」后稳住手机约半秒，最多等待 5 秒。校准时不要求 ARKit 已定位。校准完成后按提示确认定位正常和 PC 回读可用，开始遥操作，再点「开始六自由度跟随」。启用时以当前位姿为起点。先在仿真中以小幅慢动作逐轴验证。手机根据 ARKit 相机位移和末端回读生成 v_lin_norm，同时发送 CoreMotion 姿态目标 q_target。PC 继续执行速度限制、IK 和工作空间检查。
 4. 按住离合退出姿态追踪并发送零速度，等待末端停稳后调整握姿。松开后保持手机稳定，至少等待 150 ms 和新回读，再以实际末端位姿重建基准。超过 2 秒仍未接管会退出同步。夹爪按钮仍可使用。点击夹爪时暂停平移约 100 ms，随后继续追踪位置。返回主控或进入后台关闭相机。
 
-平移误差超过 2.5 mm 开始修正，低于 1.5 mm 进入减速保持，速度上限取 0.06 m/s 与 PC 配置中较小值，常规加速度上限 0.35 m/s²。跟踪受限、相机数据超过 120 ms、末端位置回包超过 200 ms、未锁定方向的位置误差达 10 cm、姿态目标与回读偏差超过约 30°、目标偏移超过 20 cm 或手机偏移达 45 cm 时退出同步，需重新校准。速度限制会引起跟随延迟，手机停下后末端可能继续追赶目标。ARKit 估计的是相机位置，绕手腕转动也可能引入位移。
+平移误差超过 2.5 mm 开始修正，低于 1.5 mm 进入减速保持，速度上限取 0.06 m/s 与 PC 配置中较小值，常规加速度上限 0.35 m/s²。跟踪受限、相机数据超过 120 ms、末端位置回包超过 200 ms、未锁定方向的位置误差达 10 cm、姿态目标与回读偏差超过约 30°、目标偏移超过 20 cm 或手机偏移达 45 cm 时退出同步，需重新校准。速度限制会引起跟随延迟，手机停下后末端可能继续追赶目标。未标定旋转中心时，ARKit 使用相机位置，绕手腕转动也可能引入位移。
 
 ### 回读时效与验证
 
@@ -428,7 +450,7 @@ swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift EmbodiedTel
 
 ## 手动摇杆
 
-松开所有摇杆后点左盘旁的「标准 / 精细」切换。默认标准档。精细档分别对合成后的平移和旋转速度向量做非线性缩放，最大值均为标准档的 35%。屏幕百分比表示相对 PC 速度上限的指令比例，实际运动仍受 PC 加速度约束。档位不影响 IMU 或 6D 跟随。
+松开所有摇杆后点左盘旁的档位菜单选择精细、标准或快速。默认标准档。快速档提升中段响应，50% 有效推力对应 68% 输出，满杆保持 100%。精细档分别对合成后的平移和旋转速度向量做非线性缩放，最大值均为标准档的 35%。屏幕百分比表示相对 PC 速度上限的指令比例，实际运动仍受 PC 加速度约束。档位不影响 IMU 或 6D 跟随。
 
 两个圆盘共用径向 12% 死区和 ±5° 单轴保护，5° 到 10° 平滑过渡。XY 盘保留上 +X、右 +Y，姿态盘上 +Pitch、右 +Yaw。Z 和 Roll 独立回中。松开或取消手势时立即发送剩余输入，最后一根杆松开时发零速度。开始会话后需重新触摸摇杆。
 
@@ -437,3 +459,30 @@ swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift EmbodiedTel
 底部「震感」可选关闭、轻柔、标准、强烈，默认标准并记住选择。松开所有摇杆、停止实时跟随后可调。摇杆按下、推出死区、进入单轴区、推到边缘和回中时提供触觉提示。相邻普通提示间隔至少 55 ms，警告间隔至少 800 ms。持续推杆不会连续震动。
 
 夹爪到达目标开度及校准成功时提示。IMU / 6D 实时跟随期间仅保留警告，降低震动干扰。PC 的 motion_warning 字段报告工作空间越界、关节步长超限或逆解失败，需同步更新 PC 服务。触觉反馈取决于设备硬件和系统设置。
+
+### 排查 XYZ 跟随
+
+「仅旋转」不会发送手机平移。选择「6D 平移＋旋转」并开启跟随后，左侧显示手机相对位移（mm，未乘增益）和本机生成的速度（mm/s）。手机位移变化但指令持续为零时先检查平移轴锁和死区。PC 遥测 flags 中 spatial 表示收到携带回读时间的 6D 指令，orientation_only 表示普通姿态包。旧日志仅含 imu_ori 时无法区分。
+
+空间平移使用相机帧速度前馈、位置反馈和剩余距离刹车。PC 在 IMU 模式以当前关节为逆解参考，位置残差超过 4 mm 时拒绝该步。平移速度归零后固定位置基准，漂移超过 15 mm 时结束遥操作。重新接管前请检查姿态和工作空间。
+
+### 启动时校准消失
+
+先校准后启动遥操作或先启动后校准均可。正常启动保留校准，点「开始六自由度跟随」时再以最新手机姿态、相机位置及末端回读建立基准。启动后若日志显示 fsm_ENABLED 且 ticks 为 0，请确认 PC 服务已重启加载新版控制器。跟随前显示的回读时间是手机距上次收到新状态的间隔，不代表网络往返时延。
+
+### 手腕旋转中心补偿
+
+1. 结束遥操作，进入「6D 平移＋旋转」，等待定位正常。打开「调参 / 记录」里的「手腕旋转中心」。标定与预览不向机械臂发送动作。
+2. 手腕靠在固定支点上，保持握姿，点「开始标定 · 8 秒」。先等 1 秒，再按倒计时分别左右转动、上下俯仰约 ±25°。只沿一轴转动无法确定中心。
+3. 成功后，回到舒适姿势，点「预览归零」。观察原地转动时的补偿后位移，再试小幅平移。若原地转动时数值仍明显增大，请重新标定或关闭补偿。预览归零只改变显示参考点。
+4. 关闭设置，完成姿态校准、开始遥操作和跟随。补偿 XYZ 是按旋转中心修正后的基座系位移，单位 mm。离合恢复时重新建立相对基准。换手或握姿改变时需重标。退出 6D、断开连接或进入后台会清除补偿，重新标定失败也不会沿用旧结果。
+
+算法使用同一 ARFrame 的相机位置和旋转矩阵，拟合相机局部坐标下的固定偏移。若样本不足、多轴运动不足、偏移超过 32 cm、均方根误差超过 6 mm 或单帧残差达到 18 mm，会拒绝结果。以旋转为主且剩余位移较小时，额外增加最多 2 mm 的平移死区。手腕并非理想刚性支点，真实平移与转动仍可能相互影响。
+
+### 6D 快速档
+
+停止跟随后打开「调参 / 记录 → 平移」，选择「快速档」。它缩短平移滤波时间并提高速度前馈与位置反馈，保留原有移动比例、刹车、速度与加速度限制。默认标准档。6D 快速档和手动摇杆档位相互独立；噪声明显或网络延迟较大时建议使用标准档。
+
+### 手动旋转时的位置保持
+
+仅操作 Pitch、Yaw 或 Roll 时，PC 自动记录平移停止时的末端 XYZ，旋转过程中持续使用这个基准。主动推 XY 或 Z 时释放位置锁，平移减速至零且仍有旋转输入时在新位置重新锁定。全部回中并完成减速后不再追踪旧位置。遥测中的 xyz_hold 表示位置锁生效，position_recovery 表示偏移超过 2 mm，正在减慢旋转。偏移达到 7 mm 时暂停旋转并优先纠偏，超过 15 mm 时结束会话。锁定点是机器人模型配置的末端参考点，夹爪尖端若与参考点不重合仍会随转动划弧。

@@ -2,6 +2,7 @@ import Foundation
 
 /// 极简 WebSocket 客户端（文本 JSON 帧），所有回调统一派发到主线程。
 final class TeleopClient: NSObject, URLSessionWebSocketDelegate {
+    var onActionSubmitted: ((String) -> Void)?
     var onOpen: (() -> Void)?
     var onClose: (() -> Void)?
     var onError: ((String) -> Void)?
@@ -43,7 +44,7 @@ final class TeleopClient: NSObject, URLSessionWebSocketDelegate {
     func send(_ dict: [String: Any], urgent: Bool = false) {
         guard let t = task, t.state == .running else { return }
         let kind = dict["type"] as? String
-        let motion = kind == "teleop_twist" && !urgent
+        let motion = (kind == "teleop_twist" || kind == "robot_action") && !urgent
         let raw = kind == "imu_sample"
         if urgent || kind == "teleop_end" { pendingMotion = nil }
         if motion && motionInFlight {
@@ -54,6 +55,7 @@ final class TeleopClient: NSObject, URLSessionWebSocketDelegate {
         guard JSONSerialization.isValidJSONObject(dict),
               let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else { return }
+        if kind == "robot_action" || kind == "gripper_cmd" { onActionSubmitted?(text) }
         if motion { motionInFlight = true }
         if raw { rawInFlight = true }
         t.send(.string(text)) { [weak self] error in
