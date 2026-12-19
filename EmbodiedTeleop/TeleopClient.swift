@@ -67,7 +67,7 @@ final class TeleopClient: NSObject, URLSessionWebSocketDelegate {
                             self.onMessage?(obj)
                         }
                     }
-                case .binary:
+                case .data:
                     break
                 @unknown default:
                     break
