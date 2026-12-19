@@ -8,6 +8,270 @@ SwiftUI iOS App：横屏布局、XY 平面大左盘（±Y 对调 + 单轴 ±5° 
 - macOS + Xcode 15+，以及自己的签名 Team
 - PC 与 iPhone 连接同一个 Wi-Fi / 局域网
 
+## 连接方式与数据协议（客户端适配）
+
+### 1. 连接与传输
+
+- **传输层**：WebSocket over TCP，地址 `ws://<PC局域网IP>:<port>/ws`，默认端口 `8000`；无鉴权、无自定义子协议。
+- **消息格式**：使用 WebSocket **文本帧**，每条消息为一个 UTF-8 JSON 对象（无二进制帧）；`type` 字段区分消息类型。
+- **启动服务**：PC 端在工程根目录执行 `python run.py --host 0.0.0.0 --port 8000`，Windows 防火墙需允许 8000 端口。
+- **前提状态**：先连接 PC 网页并使能机械臂，`state.fsm` 为 `ENABLED` 后才能发送 `teleop_begin`。
+- **握手**：没有强制 `hello` / `ping` 握手；WebSocket 建连后即可直接发送业务消息。App 连接成功后才会启动 IMU 采样。
+- **会话**：一次只能有一个遥操作会话。App 在 `teleop_begin` 生成 UUID 作为 `session_id`，后续 `teleop_twist` / `teleop_end` 必须携带同一 `session_id`；PC 对旧 `seq`（`seq <= 上次 seq`）静默丢弃，对错误 `session_id` 返回 `teleop_rejected`。
+- **频率与看门狗**：`teleop_twist` 默认 30Hz，`deadman=true`；PC 默认超过 0.2s（`command_timeout_s`）未收到新包，或收到 `deadman=false` 时，按加速度限幅减速归零。App 松开摇杆时由 30Hz 周期包持续发送零速（`deadman=true`）；结束会话、退后台或断线时发送零速 `teleop_twist`（`deadman=false`）与 `teleop_end`。
+- **客户端发送策略**（便于自定义客户端对齐）：`teleop_twist` 只保留最新一帧待发，若上一帧仍在途则覆盖旧待发帧；排队超过 80ms 的旧帧丢弃。`teleop_end` 与急停零速包（`urgent=true`）绕过队列立即发送。`imu_sample` 在已有 `teleop_twist` 等待或在途时直接丢弃，不做积压。
+- **时间戳**：`ts_ms` 为发送方 Unix 毫秒时间戳，仅用于日志/诊断；`feedback_mono` 是 PC 状态里的 `time.perf_counter()` 单调时间戳，客户端必须原样回传，两端无需同步系统时间。PC 只接受年龄 `0~0.20s` 的 `feedback_mono`。
+
+### 2. 通用数值约定
+
+- 三维向量顺序为 `[x, y, z]`；`frame: "base"` 表示机械臂**基座坐标系**。
+- `v_lin_norm`：归一化平移速度意图，各分量范围 `[-1, 1]` 且向量模长 `≤ 1`；PC 按 `v_lin_norm × v_max`（m/s）换算物理速度。
+- `v_ang_norm`：归一化姿态角速度意图，顺序 `[roll, pitch, yaw]`（即旋转向量 `[x, y, z]` 分量），模长 `≤ 1`；PC 按 `v_ang_norm × w_max`（rad/s）换算。
+- 四元数统一为 **`[w, x, y, z]`**，单位四元数；欧拉角 `rpy_deg` 为 `[roll, pitch, yaw]`，单位**度**。
+- 旋转向量单位 rad，`rotation_rate` 单位 rad/s；CoreMotion 的 `gravity`、`user_accel` 保留原始 g 单位。
+- 坐标系：`frame: "base"`；6D 跟随要求 PC 配置 `vel_frame: "base"`，否则校准时客户端会报“请更新 PC 服务并将 vel_frame 设置为 base”。
+
+### 3. 客户端 → PC（上行消息）
+
+#### 3.1 开始遥操作 `teleop_begin`
+
+```json
+{
+  "type": "teleop_begin",
+  "session_id": "b0c1f6b0-6a1d-4e2f-9f4e-8a1f2d3c4b5a",
+  "client": "ios",
+  "version": 2,
+  "ts_ms": 1760000000000
+}
+```
+
+成功回复（`teleop_ack` 必须原样返回请求的 `session_id`，否则客户端会忽略该回包）：
+
+```json
+{
+  "type": "teleop_ack",
+  "action": "begin",
+  "ok": true,
+  "session_id": "b0c1f6b0-6a1d-4e2f-9f4e-8a1f2d3c4b5a",
+  "config": { "v_max": 0.06, "w_max": 0.5, "vel_frame": "base", "control_hz": 50 }
+}
+```
+
+失败为 `{"type":"teleop_ack","action":"begin","ok":false,"error":"..."}`。客户端等待 3 秒未收到成功回包会断开连接。
+
+#### 3.2 运动指令 `teleop_twist`（30Hz）
+
+手动模式（摇杆控制）：
+
+```json
+{
+  "type": "teleop_twist",
+  "session_id": "b0c1f6b0-6a1d-4e2f-9f4e-8a1f2d3c4b5a",
+  "seq": 128,
+  "ts_ms": 1760000000128,
+  "deadman": true,
+  "frame": "base",
+  "v_lin_norm": [0.42, 0.18, 0.0],
+  "v_ang_norm": [0.0, 0.10, 0.20],
+  "ori_mode": "manual"
+}
+```
+
+IMU / 6D 模式（绝对姿态目标）：
+
+```json
+{
+  "type": "teleop_twist",
+  "session_id": "b0c1f6b0-6a1d-4e2f-9f4e-8a1f2d3c4b5a",
+  "seq": 129,
+  "ts_ms": 1760000000129,
+  "deadman": true,
+  "frame": "base",
+  "v_lin_norm": [0.42, 0.18, 0.0],
+  "v_ang_norm": [0.0, 0.0, 0.0],
+  "ori_mode": "imu",
+  "q_target": [0.9998, 0.0, 0.01, 0.015],
+  "feedback_mono": 51234.567
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `session_id` | string | 是 | 与 `teleop_begin` 一致 |
+| `seq` | int | 是 | 会话内单调递增，从 1 开始 |
+| `ts_ms` | int | 是 | Unix 毫秒时间戳 |
+| `deadman` | bool | 是 | 正常周期包为 `true`；结束/急停零速包为 `false` |
+| `frame` | string | 是 | `"base"`（旧服务也支持 `"world"`） |
+| `v_lin_norm` | float[3] | 是 | 归一化平移速度意图 |
+| `v_ang_norm` | float[3] | 手动必填 | 手动角速度意图；`ori_mode=imu` 时填 `[0,0,0]` |
+| `ori_mode` | string | 否 | `"manual"`（默认）或 `"imu"`（绝对姿态目标） |
+| `q_target` | float[4] | `ori_mode=imu` 必填 | 末端目标姿态 `[w,x,y,z]`，需单位四元数；PC 按 `max_ori_step_rad` 单拍限幅后参与 IK |
+| `feedback_mono` | float | 可选 | 6D 跟随时回传最近一次 `state.feedback_mono`；PC 校验回读年龄，超过 0.2s 则该指令失效并减速保持 |
+
+补充行为：
+
+- 手动模式下 `ori_mode="manual"`，不需要 `q_target`。
+- IMU 模式下客户端输出的是经限速/限加速度滤波后的绝对姿态目标 `q_target`；PC 会再次按 `max_ori_step_rad` 限幅，不会直接跳变。
+- 6D 跟随（`ori_mode="imu"` 且带 `feedback_mono`）由手机 ARKit 位移与末端回读生成 `v_lin_norm`，同时用 `q_target` 控制姿态。
+- 按住离合时：位置速度置零、姿态保持上一帧目标；6D 模式下发送 `ori_mode="manual"` 与全零向量，退出姿态目标跟踪，松开并稳定后重新接管。
+- 零速/结束包 `sendZeroOnce` 为 `deadman=false`、`frame="base"`、`v_lin_norm=[0,0,0]`、`v_ang_norm=[0,0,0]`、`ori_mode="manual"`，并加 `urgent=true` 立即发送。
+
+#### 3.3 结束遥操作 `teleop_end`
+
+```json
+{
+  "type": "teleop_end",
+  "session_id": "b0c1f6b0-6a1d-4e2f-9f4e-8a1f2d3c4b5a",
+  "reason": "user_end"
+}
+```
+
+`reason` 常见值：`user_end`、`user_disconnect`、`app_background`。回复：
+
+```json
+{ "type": "teleop_ack", "action": "end", "ok": true, "active": false, "session_id": "b0c1...", "reason": "user_end" }
+```
+
+#### 3.4 姿态校准 `teleop_imu_calib`
+
+请求（不产生运动）：
+
+```json
+{
+  "type": "teleop_imu_calib",
+  "req_id": "calib-1760000000000-3",
+  "ts_ms": 1760000000000
+}
+```
+
+成功回复：
+
+```json
+{
+  "type": "teleop_imu_calib_ack",
+  "req_id": "calib-1760000000000-3",
+  "ok": true,
+  "ts_ms": 1760000000001,
+  "quat": [0.9998, 0.0, 0.01, 0.015],
+  "vel_frame": "base",
+  "v_max": 0.06
+}
+```
+
+- `quat` 为当前末端姿态 `[w,x,y,z]`：`vel_frame=base` 时是基座系姿态，否则为世界系姿态。
+- 失败：`{"type":"teleop_imu_calib_ack","req_id":"...","ok":false,"ts_ms":...,"error":"..."}`。
+- 客户端 2 秒未收到匹配 `req_id` 的回包会报校准超时；开启 6D 时要求 `vel_frame == "base"` 且 `v_max ∈ [0.005, 0.5]`。
+- 客户端校准前会先等待手机静止稳定（采样锁定）再取平均姿态，保证初始目标误差为 0、不跳变。
+
+#### 3.5 IMU 原始采样 `imu_sample`（30Hz，仅记录观测）
+
+```json
+{
+  "type": "imu_sample",
+  "ts_ms": 1760000000000,
+  "seq": 42,
+  "ref_frame": "xArbitraryZVertical",
+  "quat": [0.9998, 0.0, 0.01, 0.015],
+  "rpy_deg": [1.2, 0.3, -0.5],
+  "rotation_rate": [0.01, -0.02, 0.03],
+  "gravity": [0.0, 0.0, -1.0],
+  "user_accel": [0.001, 0.002, 0.999]
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `ts_ms` | number | iOS 采集时的 Unix 毫秒时间戳 |
+| `seq` | int | `imu_sample` 独立递增序号 |
+| `ref_frame` | string | CoreMotion 参考系，固定 `"xArbitraryZVertical"` |
+| `quat` | float[4] | 手机原始姿态四元数 `[w,x,y,z]` |
+| `rpy_deg` | float[3] | `[roll, pitch, yaw]`，度 |
+| `rotation_rate` | float[3] | 设备角速度 `[x,y,z]`，rad/s |
+| `gravity` | float[3] | 重力加速度 `[x,y,z]`，g |
+| `user_accel` | float[3] | 用户加速度 `[x,y,z]`，g |
+
+该消息仅用于 PC 端写入 `data/teleop/imu/imu_YYYYmmdd_HHMMSS.csv` 做观测分析，不参与运动控制；只有顶栏「IMU发送」开启且已连接时才发送。
+
+#### 3.6 夹爪 `gripper_cmd`
+
+```json
+{
+  "type": "gripper_cmd",
+  "req_id": "g-1760000000000-7",
+  "action": "close",
+  "value": 0.0,
+  "ts_ms": 1760000000000
+}
+```
+
+- `action`：`"open"` 或 `"close"`；PC 按配置 `gripper_open_value=1.0` / `gripper_close_value=0.0` 映射目标，`value` 仅作兼容/参考。
+- 允许状态：`fsm == "ENABLED"`，或 `fsm == "RUNNING"` 且遥操作会话激活；否则返回错误。
+- 回复：
+
+```json
+{
+  "type": "joint_ack",
+  "action": "gripper",
+  "ok": true,
+  "req_id": "g-1760000000000-7",
+  "value": 0.0
+}
+```
+
+### 4. PC → 客户端（下行消息，适配所需字段）
+
+#### 4.1 状态快照 `state`（默认 20Hz）
+
+```json
+{
+  "type": "state",
+  "timestamp": 1760000000.123,
+  "feedback_mono": 51234.567,
+  "fsm": "RUNNING",
+  "connected": true,
+  "gripper": 0.23,
+  "target_gripper": 0.0,
+  "ee_pos_base": [0.31, 0.02, 0.45],
+  "ee_quat_base": [0.9998, 0.0, 0.01, 0.015],
+  "joints": [0.0, 0.1],
+  "joint_vels": [0.0, 0.0],
+  "target_joints": [0.0, 0.1]
+}
+```
+
+客户端实际依赖：
+
+| 字段 | 说明 |
+| --- | --- |
+| `fsm` | 机械臂状态；遥操作中应为 `RUNNING` |
+| `connected` | 机器人后端连接状态；6D 回读时效判断要求为 `true` |
+| `gripper` | 当前夹爪回读开度 `[0,1]`；闭合夹持时可能无法到 0 |
+| `target_gripper` | 最近下发的夹爪目标开度；用于决定“下一步动作”，避免按回读误判 |
+| `ee_pos_base` | 末端在基座系位置 `[x,y,z]`，m；缺失或非有限值会使 6D 跟随停止 |
+| `ee_quat_base` | 末端在基座系姿态 `[w,x,y,z]`；缺失时 6D 拒绝继续 |
+| `feedback_mono` | 生成该状态时 PC 的 `perf_counter()`；必须随新状态单调递增，重复/倒退包客户端会忽略时效更新 |
+
+#### 4.2 遥操作状态 `teleop_status`（控制循环周期广播）
+
+关键字段：`active`、`session_id`、`seq`、`cmd_age_ms`、`ori_mode`、`v_cmd`、`w_cmd`、`ik_fail_count`、`motion_warning`、`last_error`。
+
+- `active=false` 且 `session_id` 匹配当前会话时，客户端立即停止本地遥操作。
+- `motion_warning` 非空（如工作空间越界、关节步长超限、逆解失败）时触发警告触觉反馈。
+- PC 停止会话时可能携带 `reason` 字段，用于界面提示停止原因。
+
+#### 4.3 错误与拒绝
+
+- 未知类型：`{"type":"error","code":"unknown_type","message":"未知消息类型: ..."}`；PC 服务更新后需重启旧进程，否则旧进程不识别 `imu_sample` / `teleop_imu_calib`。
+- 遥操作指令被拒绝：`{"type":"error","code":"teleop_rejected","message":"<原因>","req":"teleop_twist"}`；6D 跟随时会触发停止跟随并提示重新校准。
+
+### 5. 客户端适配检查清单
+
+1. PC 端启动的服务需包含 `teleop_begin` / `teleop_twist` / `teleop_end` / `teleop_imu_calib` / `imu_sample` / `gripper_cmd` 处理器。
+2. `teleop_begin` 成功回包必须原样返回请求中的 `session_id`。
+3. `state` 至少提供 `fsm`、`connected`、`gripper`、`target_gripper`、`ee_pos_base`、`ee_quat_base`、`feedback_mono`。
+4. 6D 跟随需 PC 配置 `teleop.vel_frame = "base"`；校准回包需返回 `quat`、`vel_frame`、`v_max`。
+5. `teleop_twist` 需 30Hz 持续发送且 `deadman=true`；超时或 `deadman=false` 时 PC 按加速度限幅减速保持。
+
 ## 生成并打开工程
 
 方式 A（推荐，使用 XcodeGen）：
