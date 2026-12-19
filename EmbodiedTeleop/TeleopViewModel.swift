@@ -210,6 +210,10 @@ final class TeleopViewModel: ObservableObject {
     func leftChanged(dx: Double, dyUp: Double) {
         leftTouching = true
         leftOutput = TeleopMath.left(dx: dx, dyUp: dyUp)
+        // 左盘一移动就实时更新右补轴缺失维度，不依赖右摇杆是否按下。
+        if leftOutput.magnitude > 0.0 && leftOutput.missingAxis >= 0 {
+            rightLockedAxis = leftOutput.missingAxis
+        }
         recomputeLinear()
     }
 
@@ -219,7 +223,7 @@ final class TeleopViewModel: ObservableObject {
         recomputeLinear()
     }
 
-    /// 右摇杆按下瞬间锁定当前左盘缺失轴；左盘在死区时沿用上次锁定轴。
+    /// 右摇杆按下时沿用左盘当前缺失轴；左盘移动时会实时刷新该维度。
     func rightBegan() {
         rightTouching = true
         if leftTouching && leftOutput.magnitude > 0.0 && leftOutput.missingAxis >= 0 {

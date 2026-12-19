@@ -75,6 +75,8 @@ struct HexSectorOverlay: View {
         GeometryReader { geo in
             let c = CGPoint(x: geo.size.width / 2.0, y: geo.size.height / 2.0)
             let R = min(geo.size.width, geo.size.height) / 2.0 - 8.0
+            let labelR = R * 0.78
+            let labelSize = max(CGFloat(9.0), min(CGFloat(14.0), geo.size.width * 0.075))
             ZStack {
                 Path { p in
                     for i in 0..<3 {
@@ -87,6 +89,21 @@ struct HexSectorOverlay: View {
                     }
                 }
                 .stroke(Color(red: 0.77, green: 0.82, blue: 0.87), lineWidth: 1.2)
+
+                ForEach(0..<6, id: \.self) { i in
+                    let angle = Double(i) * Double.pi / 3.0
+                    Text(TeleopAxes.clockwise[i].label)
+                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                        .foregroundColor(Color(red: 0.27, green: 0.33, blue: 0.43))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.88))
+                        .clipShape(Capsule())
+                        .position(
+                            x: c.x + CGFloat(sin(angle)) * labelR,
+                            y: c.y - CGFloat(cos(angle)) * labelR
+                        )
+                }
 
                 Circle()
                     .stroke(
