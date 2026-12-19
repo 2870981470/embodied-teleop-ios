@@ -1,7 +1,7 @@
 import Foundation
 
 enum ManualGear: String, CaseIterable {
-    case fine = "精细", standard = "标准", fast = "快速"
+    case fine = "精细", standard = "标准", fast = "快速", smart = "智能"
 }
 
 
@@ -113,6 +113,7 @@ enum TeleopMath {
         let n = min(1, sqrt(vector.reduce(0.0) { $0 + $1 * $1 }))
         let gain: Double
         switch gear {
+        case .smart: gain = 0.22 + 0.78 * n * (2 - n)
         case .fine: gain = 0.35 * (0.45 + 0.55 * n)
         case .standard: return vector
         case .fast: gain = 1 + 0.72 * (1 - n)

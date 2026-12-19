@@ -46,12 +46,26 @@ struct ActionLimits {
 }
 
 // Independent of UIKit, ARKit and WebSocket. The sender supplies timing and feedback.
+// Reduce only motion that increases lag. Reversing the input stays responsive.
+func trackingScale(_ lag: [Double], _ step: [Double], limit: Double) -> Double {
+    let distance = QuatMath.norm(lag)
+    guard distance > limit * 0.5 else { return 1 }
+    let projection = zip(lag, step).reduce(0.0) { $0 + $1.0 * $1.1 }
+    if projection < 0 { return 1 }
+    return max(0, 2 * (1 - distance / limit))
+}
+
 struct ActionEngine {
+    private(set) var interruption = "动作数据无效"
     let limits: ActionLimits
     private var target: EndEffectorPose?
     private var lastTime: Double?
     private var velocity = [0.0, 0.0, 0.0]
     private var omega = [0.0, 0.0, 0.0]
+    private var translationRamp = VelocityRamp()
+    private var rotationRamp = VelocityRamp()
+    private(set) var errors = (position: 0.0, rotation: 0.0)
+    private(set) var scale = 1.0
     private var translating = false
 
     init(limits: ActionLimits) { self.limits = limits }
@@ -73,9 +87,12 @@ struct ActionEngine {
     // change the meaning of the next one, and resends do not integrate twice.
     mutating func generate(mode: ActionMode, time: Double, actual: EndEffectorPose,
                            linear: [Double], angular: [Double], orientation: [Double]?,
-                           position: [Double]?, gripper: Double, lockXYZ: Bool) -> [String: Any]? {
+                           position: [Double]?, gripper: Double, lockXYZ: Bool, smooth: Bool = false) -> [String: Any]? {
         let elapsed = time - (lastTime ?? time)
-        guard elapsed >= 0, elapsed < 0.12, mode != .legacy,
+        interruption = "控制帧间隔过长"
+        guard elapsed >= 0, elapsed < 0.12 else { return nil }
+        interruption = "动作数据无效"
+        guard mode != .legacy,
               actual.position.count == 3, actual.quaternion.count == 4,
               linear.count == 3, angular.count == 3, (0...1).contains(gripper) else { return nil }
         guard actual.position.allSatisfy({ $0.isFinite }),
@@ -98,15 +115,39 @@ struct ActionEngine {
         if let q = orientation {
             goal = EndEffectorPose(position: lockXYZ ? p0 : (position ?? p0), quaternion: q)
         } else {
-            velocity = slew(velocity, input.map { $0 * limits.linear }, dt * limits.acceleration)
-            omega = slew(omega, bounded(angular, 1).map { $0 * limits.angular }, dt * limits.angularAcceleration)
+            let v = input.map { $0 * limits.linear }
+            let w = bounded(angular, 1).map { $0 * limits.angular }
+            if smooth {
+                velocity = translationRamp.next(velocity, v, dt: dt, limit: limits.acceleration)
+                omega = rotationRamp.next(omega, w, dt: dt, limit: limits.angularAcceleration)
+            } else {
+                velocity = slew(velocity, v, dt * limits.acceleration)
+                omega = slew(omega, w, dt * limits.angularAcceleration)
+            }
+            if mode != .twist {
+                let lag = zip(p0, actual.position).map { $0.0 - $0.1 }
+                let rotation = rotationError(prior.quaternion, actual.quaternion)
+                let vScale = trackingScale(lag, velocity, limit: 0.030)
+                let wScale = trackingScale(rotation, omega, limit: 0.18)
+                velocity = velocity.map { $0 * vScale }
+                omega = omega.map { $0 * wScale }
+            }
             let p = zip(p0, velocity).map { $0.0 + $0.1 * dt }
             let q = QuatMath.mul(QuatMath.exp(omega.map { $0 * dt }), prior.quaternion)
             goal = EndEffectorPose(position: p, quaternion: q)
         }
         let dp = zip(goal.position, actual.position).map { $0.0 - $0.1 }
         let dr = rotationError(goal.quaternion, actual.quaternion)
-        guard QuatMath.norm(dp) < (lockXYZ ? 0.015 : 0.10), QuatMath.norm(dr) < 0.52 else { return nil }
+        errors = (QuatMath.norm(dp), QuatMath.norm(dr))
+        scale = mode == .twist ? 1 : min(trackingScale(dp, dp, limit: 0.030), trackingScale(dr, dr, limit: 0.18))
+        guard QuatMath.norm(dp) < (lockXYZ ? 0.015 : 0.10) else {
+            interruption = String(format: "位置偏差 %.1f mm", QuatMath.norm(dp) * 1000)
+            return nil
+        }
+        guard QuatMath.norm(dr) < 0.52 else {
+            interruption = String(format: "姿态偏差 %.1f°", QuatMath.norm(dr) * 180 / .pi)
+            return nil
+        }
         target = goal
         var fields: [String: Any] = ["mode": mode.rawValue, "lock_xyz": lockXYZ]
         switch mode {

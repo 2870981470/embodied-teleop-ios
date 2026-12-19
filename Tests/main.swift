@@ -266,3 +266,113 @@ func checkDirectActions() {
 }
 checkDirectActions()
 print("Direct action checks passed")
+
+// A stationary robot must not cause unbounded integration or erase the session.
+func checkTrackingLag() {
+    let limits = ActionLimits(config: ["vel_frame": "base", "v_max": 0.08, "w_max": 0.5,
+                                       "accel_lin": 0.6, "accel_ang": 3.0])!
+    let zero = [0.0, 0.0, 0.0]
+    let actual = EndEffectorPose(position: zero, quaternion: QuatMath.identity)
+    var engine = ActionEngine(limits: limits)
+    var spatial = SpatialControl(camera, robot: .zero, speedLimit: 0.08)!
+    var trajectory = AttitudeTrajectory(QuatMath.identity)
+    for i in 0...300 {
+        let t = Double(i) / 30
+        let packet = engine.generate(mode: .delta, time: t, actual: actual,
+            linear: [1, 0, 0], angular: [0, 0, 1], orientation: nil, position: nil,
+            gripper: 0.7, lockXYZ: false)!
+        let a = packet["action"] as! [Double]
+        precondition(a[0] <= 0.031 && a[5] <= 0.181)
+        let pose = CameraPose(time: t, position: SIMD3(0, 0, -0.08), forward: camera.forward)
+        precondition(spatial.command(pose, actual: .zero, gain: 1, elapsed: 1.0 / 30, generatePose: true) != nil)
+        precondition(spatial.positionGoal[0] <= 0.031)
+        trajectory.advance(phone: QuatMath.exp([0, 0, 0.8]), reference: actual.quaternion,
+            base: actual.quaternion, gain: 1, locks: 0, elapsed: 1.0 / 30, measured: actual.quaternion)
+        precondition(QuatMath.norm(rotationError(trajectory.output, actual.quaternion)) <= 0.181)
+        if i == 300 { precondition(a[0] > 0.014 && a[5] > 0.09) }
+    }
+    precondition(trackingScale([0.04, 0, 0], [-1, 0, 0], limit: 0.03) == 1)
+    engine.reset()
+    let restarted = engine.generate(mode: .delta, time: 15, actual: actual,
+        linear: [1, 0, 0], angular: zero, orientation: nil, position: nil, gripper: 0.7, lockXYZ: false)!
+    precondition(Array((restarted["action"] as! [Double]).prefix(6)) == zero + zero)
+    let drift = EndEffectorPose(position: [0.15, 0, 0], quaternion: actual.quaternion)
+    precondition(engine.generate(mode: .delta, time: 15.03, actual: drift, linear: [1, 0, 0],
+        angular: zero, orientation: nil, position: nil, gripper: 0.7, lockXYZ: false) == nil)
+}
+checkTrackingLag()
+print("Tracking lag checks passed")
+
+func checkComfortControls() {
+    var stick = SmartStick()
+    precondition(stick.pad(0.02, 0.8).direction[1] == 0)
+    precondition(stick.pad(0.09, 0.8).direction[1] == 0)
+    precondition(stick.pad(0.18, 0.8).direction[1] > 0)
+    precondition(stick.pad(0.03, 0.04).magnitude == 0)
+    for i in 0...100 {
+        let t = Double(i) / 100
+        let response = TeleopMath.manualOutput([t, 0, 0], gear: .smart)
+        precondition(response[0] >= 0 && response[0] <= t + 1e-10)
+    }
+    let dt = 1.0 / 30
+    var ramp = VelocityRamp()
+    let zero = [0.0, 0.0, 0.0]
+    var v = zero
+    for i in 0..<60 {
+        let next = ramp.next(v, [i < 30 ? 0.08 : -0.08, 0, 0], dt: dt, limit: 0.6)
+        precondition(abs(next[0] - v[0]) <= 0.6 * dt + 1e-9)
+        precondition(abs(next[0]) <= 0.080001)
+        v = next
+    }
+    precondition(v[0] < -0.079)
+    precondition(ramp.next(v, zero, dt: dt, limit: 0.6) == zero)
+    var filter = AdaptiveMotion()
+    var fixed = AdaptiveMotion()
+    var masked = AdaptiveMotion()
+    var unmasked = AdaptiveMotion()
+    var stable = SIMD3<Double>.zero
+    var direct = stable
+    var suppressed = stable
+    var normal = stable
+    for i in 0..<120 {
+        let x = Double(min(i, 60)) * 0.0005
+        let point = SIMD3(x, 0, 0)
+        stable = filter.update(point, dt: dt, angular: false, otherSpeed: 0, adaptive: true, assist: true, prediction: 0)
+        direct = fixed.update(point, dt: dt, angular: false, otherSpeed: 0, adaptive: false, assist: false, prediction: 0)
+        suppressed = masked.update(point, dt: dt, angular: false, otherSpeed: 1, adaptive: false, assist: true, prediction: 0)
+        normal = unmasked.update(point, dt: dt, angular: false, otherSpeed: 1, adaptive: false, assist: false, prediction: 0)
+    }
+    precondition(stable.x > 0 && stable.x < direct.x)
+    precondition(abs(direct.x - 0.03) < 0.00036)
+    precondition(suppressed.x < normal.x * 0.1)
+    var control = SpatialControl(camera, robot: .zero, speedLimit: 0.08)!
+    var actual = SIMD3<Double>.zero
+    for i in 0..<180 {
+        let t = Double(i) * dt
+        let offset = min(0.04, t * 0.03)
+        let pose = CameraPose(time: t, position: SIMD3(-offset, 0, -offset), forward: camera.forward)
+        let cmd = control.command(pose, actual: actual, gain: 1, elapsed: dt, locks: 2,
+                                  generatePose: true, smart: true, adaptive: false)!
+        precondition(QuatMath.norm(cmd) <= 1.000001 && cmd[1] == 0)
+        actual = SIMD3(control.positionGoal[0], control.positionGoal[1], control.positionGoal[2])
+    }
+    precondition(abs(actual.x - 0.04) < 0.001 && actual.y == 0)
+    let start = EndEffectorPose(position: zero, quaternion: QuatMath.exp([0.4, 0, 0]))
+    for i in 0..<6 {
+        for sign in [-1.0, 1.0] {
+            let step = JogStep(actual: start, axis: i, amount: sign * 0.5, time: 1)!
+            precondition(!step.reached(start) && step.reached(step.goal))
+            if i < 3 {
+                precondition(step.goal.position[i] == sign * 0.0005)
+            } else {
+                let rotation = rotationError(step.goal.quaternion, start.quaternion)
+                precondition(abs(rotation[i - 3] - sign * Double.pi / 360) < 1e-8)
+                precondition(step.goal.position == zero)
+            }
+        }
+    }
+    precondition(JogStep(actual: start, axis: 6, amount: 1, time: 0) == nil)
+    precondition(JogStep(actual: start, axis: 0, amount: 50, time: 0) == nil)
+}
+checkComfortControls()
+print("Smart control and jog checks passed")

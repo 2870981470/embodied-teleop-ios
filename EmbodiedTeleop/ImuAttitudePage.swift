@@ -52,7 +52,7 @@ struct ImuAttitudePage: View {
                         .foregroundColor(vm.spatialEnabled ? teal : orange)
                     AttitudeCubeView(quat: visual.quat)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Text(vm.settling ? "稳住手机…" : (vm.clutch ? "保持中 · 松开接管" : "按住离合"))
+                    Text(vm.settling ? "稳住手机…" : (vm.followPaused ? "点按离合接管" : (vm.clutch ? "保持中 · 松开接管" : "按住离合")))
                         .font(.system(size: 14, weight: .bold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundColor(.white)
@@ -77,7 +77,7 @@ struct ImuAttitudePage: View {
                             .disabled(vm.imuSyncActive)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(ink)
-                        Text(vm.imuSyncActive ? (vm.spatialEnabled ? (vm.fastTranslation ? "6D 快速" : "6D 标准") : "仅旋转中") : "跟随关闭")
+                        Text(vm.imuSyncActive ? (vm.spatialEnabled ? ("6D " + vm.followGear.rawValue) : "仅旋转中") : "跟随关闭")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundColor(vm.imuSyncActive ? teal : muted)
                             .padding(.horizontal, 6)
@@ -178,12 +178,22 @@ struct ImuAttitudePage: View {
             NavigationStack {
                 Form {
                     if vm.spatialEnabled { pivotSection }
-                    Section("平移 · 锁定后该轴不发送速度") {
-                        Picker("平移响应", selection: $vm.fastTranslation) {
-                            Text("标准档").tag(false)
-                            Text("快速档").tag(true)
+                    Section("跟随模式") {
+                        Picker("模式", selection: $vm.followGear) {
+                            ForEach(ManualGear.allCases, id: \.self) { gear in
+                                Text(gear.rawValue).tag(gear)
+                            }
                         }.pickerStyle(.segmented)
-                        Text("快速档缩短起步与换向延迟，平移比例单独设置。").font(.caption)
+                        if vm.followGear == .smart {
+                            Toggle("按速度调节增益", isOn: $vm.adaptiveGain)
+                            Toggle("抑制平移和旋转串扰", isOn: $vm.intentAssist)
+                            Toggle("短时延迟补偿（最多 25 ms）", isOn: $vm.latencyAssist)
+                            Text("智能增益在下方倍率基础上变化。固定 1∶1 示教请选择标准档，并将两项倍率设为 ×1。").font(.caption)
+                        } else if vm.followGear == .fine {
+                            Text("精细档将下方两项倍率再乘以 0.4。").font(.caption)
+                        }
+                    }.disabled(vm.imuSyncActive)
+                    Section("平移 · 锁定后该轴不发送速度") {
                         Picker("平移比例", selection: $vm.translationGain) {
                             Text("平移 ×0.25").tag(0.25)
                             Text("×0.5").tag(0.5)
@@ -260,6 +270,7 @@ struct ImuAttitudePage: View {
         if vm.calibBusy { return vm.calibrationHint }
         if !vm.connected { return "相机定位与 PC 连接独立，请先在顶栏连接 PC 服务" }
         if !vm.imuAvailable { return "IMU 不可用，请检查运动权限" }
+        if vm.followPaused { return vm.settling ? "正在等待静止和新回读" : vm.lastError }
         if let issue = vm.spatialBlock { return issue }
         if !vm.lastError.isEmpty { return vm.lastError }
         if vm.spatialEnabled {

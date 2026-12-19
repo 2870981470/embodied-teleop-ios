@@ -10,6 +10,7 @@ struct ContentView: View {
     @StateObject private var layout = LayoutStore()
     @Environment(\.scenePhase) private var scenePhase
     @State private var dragOrigins: [LayoutItem: CGSize] = [:]
+    @State private var jogPanel = false
     @State private var page: TeleopPage = .control
 
     private let bg = Color(red: 0.96, green: 0.97, blue: 0.98)
@@ -30,6 +31,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { newPhase in
             vm.handleScenePhase(newPhase)
         }
+        .sheet(isPresented: $jogPanel) { JogPanel(vm: vm) }
         .preferredColorScheme(.light)
         .statusBarHidden(true)
     }
@@ -225,6 +227,13 @@ struct ContentView: View {
                         ForEach(ManualGear.allCases, id: \.self) { gear in
                             Text(gear.rawValue).tag(gear)
                         }
+                    }
+                    Toggle("锁定位置", isOn: $vm.freezeTranslation)
+                    Toggle("锁定姿态", isOn: $vm.freezeRotation)
+                    Picker("摇杆灵敏度", selection: $vm.sensitivity) {
+                        Text("50%").tag(0.5)
+                        Text("75%").tag(0.75)
+                        Text("100%").tag(1.0)
                     }
                 } label: {
                     Text(vm.manualGear.rawValue + "档 ▾")
@@ -529,8 +538,16 @@ struct ContentView: View {
                     .cornerRadius(6)
             }
             .disabled(!vm.canChangeAction)
+            if page == .control {
+                Button("微动") { jogPanel = true }
+                    .font(.caption.bold()).disabled(vm.manualTouching || layout.editing)
+                if vm.freezeTranslation || vm.freezeRotation {
+                    Text((vm.freezeTranslation ? "锁位 " : "") + (vm.freezeRotation ? "锁姿" : ""))
+                        .font(.caption2).foregroundColor(orange)
+                }
+            }
             if vm.lastError.isEmpty {
-                Text(vm.actionPreview.isEmpty ? "结束遥操作后可更换动作格式" : "XYZ  " + vm.actionPreview)
+                Text(vm.metrics.isEmpty ? (vm.actionPreview.isEmpty ? "结束遥操作后可更换动作格式" : "XYZ  " + vm.actionPreview) : vm.actionPreview + " · " + vm.metrics)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(muted)
                     .lineLimit(1)
@@ -559,5 +576,90 @@ private struct EditMiniButtonStyle: ButtonStyle {
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(red: 0.80, green: 0.85, blue: 0.94), lineWidth: 1))
             .cornerRadius(7)
             .opacity(configuration.isPressed ? 0.65 : 1.0)
+    }
+}
+private struct JogPanel: View {
+    @ObservedObject var vm: TeleopViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var distance = 1.0
+    @State private var degrees = 1.0
+    private let names = ["X", "Y", "Z", "Roll", "Pitch", "Yaw"]
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("基座系微动").bold()
+                Spacer()
+                Button("停止") { vm.cancelJog() }.tint(.red).buttonStyle(.borderedProminent)
+                Button("完成") { vm.cancelJog(); dismiss() }
+            }
+            HStack {
+                ForEach(0..<2, id: \.self) { group in
+                    VStack {
+                        Picker("步长", selection: group == 0 ? $distance : $degrees) {
+                            ForEach([0.5, 1.0, 5.0], id: \.self) { value in
+                                Text(String(format: "%g", value) + (group == 0 ? " mm" : "°")).tag(value)
+                            }
+                        }.pickerStyle(.segmented).disabled(vm.jogging)
+                        ForEach(0..<3, id: \.self) { row in
+                            let axis = group * 3 + row
+                            HStack {
+                                ForEach([-1.0, 1.0], id: \.self) { sign in
+                                    JogKey(vm: vm, axis: axis, amount: sign * (group == 0 ? distance : degrees),
+                                           title: names[axis] + (sign > 0 ? " ＋" : " −"))
+                                }
+                            }.disabled(group == 0 ? vm.freezeTranslation : vm.freezeRotation)
+                        }
+                    }
+                }
+            }.disabled(!vm.jogAvailable)
+            Text(vm.lastError.isEmpty ? (vm.jogAvailable ? "轻点一步 · 长按连续 · 松开停止连续微动" : "请选绝对位姿或增量动作，开始遥操作并等待回读") : vm.lastError)
+                .font(.caption).lineLimit(1).minimumScaleFactor(0.6)
+        }.padding().onDisappear { vm.cancelJog() }
+    }
+}
+
+private struct JogKey: View {
+    @ObservedObject var vm: TeleopViewModel
+    let axis: Int
+    let amount: Double
+    let title: String
+    @GestureState private var touching = false
+    @State private var continuous = false
+    @State private var allowed = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        Text(title).font(.headline).frame(maxWidth: .infinity, minHeight: 42)
+            .foregroundColor(enabled ? .white : .secondary)
+            .background(enabled ? (touching ? Color.orange : Color.blue) : Color.gray.opacity(0.16))
+            .cornerRadius(8)
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($touching) { _, state, _ in state = true }
+                .onChanged { value in
+                    if hypot(value.translation.width, value.translation.height) > 24 {
+                        allowed = false
+                        if continuous { vm.cancelJog() }
+                    }
+                }
+                .onEnded { _ in
+                    if allowed && !continuous && enabled { vm.beginJog(axis: axis, amount: amount, repeating: false) }
+                    allowed = false
+                })
+            .onChange(of: touching) { down in
+                if down { allowed = enabled && !vm.jogging }
+                else {
+                    if continuous { vm.cancelJog() }
+                    continuous = false
+                    allowed = false
+                }
+            }
+            .task(id: touching) {
+                guard touching else { return }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, touching, allowed, enabled, !vm.jogging else { return }
+                continuous = true
+                vm.beginJog(axis: axis, amount: amount, repeating: true)
+            }
     }
 }

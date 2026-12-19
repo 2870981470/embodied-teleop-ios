@@ -55,14 +55,25 @@ final class MotionFilter {
 // Advance only on command ticks. A delayed UI tick cannot accumulate travel credit.
 struct AttitudeTrajectory {
     private(set) var output: [Double]
+    private var adaptiveMotion = AdaptiveMotion()
     private var velocity = [0.0, 0.0, 0.0]
     init(_ start: [Double]) { output = Q.normalize(start) }
 
+    mutating func hold() { velocity = [0, 0, 0] }
+
     mutating func advance(phone: [Double], reference: [Double], base: [Double],
-                          gain: Double, locks: Int, elapsed: Double, maxSpeed: Double = 1.2, maxAccel: Double = 6) {
+                          gain: Double, locks: Int, elapsed: Double, maxSpeed: Double = 1.2, maxAccel: Double = 6, measured: [Double]? = nil,
+                          smart: Bool = false, adaptive: Bool = true, assist: Bool = true,
+                          translationSpeed: Double = 0, prediction: Double = 0) {
         let dt = min(max(elapsed, 0), 0.04)
         let delta = Q.imuBaseDeltaQuat(qPhone0: reference, qPhoneCur: phone)
         var rv = Q.rotVec(delta)
+        if smart {
+            let sample = SIMD3(rv[0], rv[1], rv[2])
+            let v = adaptiveMotion.update(sample, dt: dt, angular: true, otherSpeed: translationSpeed,
+                                          adaptive: adaptive, assist: assist, prediction: prediction)
+            rv = [v.x, v.y, v.z]
+        }
         for i in 0..<3 { rv[i] = locks & (1 << i) == 0 ? rv[i] * gain : 0 }
         let target = Q.mul(Q.exp(limited(rv, 1.4)), base)
         let error = rotationError(target, output)
@@ -73,6 +84,10 @@ struct AttitudeTrajectory {
         let change = limited(zip(desired, velocity).map { $0.0 - $0.1 }, accel * dt)
         velocity = zip(velocity, change).map { $0.0 + $0.1 }
         if distance < 1e-7 && Q.norm(velocity) < 1e-7 { return }
+        if let actual = measured {
+            let scale = trackingScale(rotationError(output, actual), velocity, limit: 0.18)
+            velocity = velocity.map { $0 * scale }
+        }
         output = Q.mul(Q.exp(velocity.map { $0 * dt }), output)
     }
 }

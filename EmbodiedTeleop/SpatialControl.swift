@@ -67,6 +67,8 @@ struct SpatialControl {
     private let robot: SIMD3<Double>
     private let x: SIMD3<Double>
     private let speedLimit: Double
+    private var adaptiveMotion = AdaptiveMotion()
+    var phoneSpeed: Double { adaptiveMotion.speed }
     private var travel = SIMD3<Double>.zero
     var positionGoal: [Double] {
         let goal = robot + travel
@@ -101,7 +103,9 @@ struct SpatialControl {
     }
 
     mutating func command(_ pose: CameraPose, actual: SIMD3<Double>, gain: Double,
-                          elapsed: Double, locks: Int = 0, generatePose: Bool = false) -> [Double]? {
+                          elapsed: Double, locks: Int = 0, generatePose: Bool = false,
+                          smart: Bool = false, adaptive: Bool = true, assist: Bool = true,
+                          angularSpeed: Double = 0, prediction: Double = 0) -> [Double]? {
         let rawDelta = pose.position - camera.position
         guard magnitude(rawDelta) < 0.45 else { return nil }
         var delta = rawDelta
@@ -115,6 +119,13 @@ struct SpatialControl {
             // Do not attenuate a deliberate translation during a turn.
             if arc > 0.006 && magnitude(delta) < 0.25 * arc {
                 margin = min(0.002, pivot.rms * gain)
+                if smart && assist {
+                    // Adapt rejection to observed pivot sweep and calibration noise.
+                    // Do not learn a new lever arm from an intentional translation.
+                    let confidence = min(1, angularSpeed / 0.5)
+                    let residual = min(0.003, min(arc * 0.15, 2 * pivot.rms + 0.0005))
+                    margin = max(margin, confidence * residual * gain)
+                }
             }
         }
         guard magnitude(delta) < 0.45 else { return nil }
@@ -123,7 +134,13 @@ struct SpatialControl {
         input = mapped
         for i in 0..<3 where locks & (1 << i) != 0 { mapped[i] = 0 }
         let dt = min(0.04, max(0, elapsed))
-        let target = mapped * gain
+        var target = mapped * gain
+        if smart {
+            let value = adaptiveMotion.update(mapped, dt: dt, angular: false, otherSpeed: angularSpeed,
+                                              adaptive: adaptive, assist: assist, prediction: prediction)
+            target = value * gain
+            for i in 0..<3 where locks & (1 << i) != 0 { target[i] = 0 }
+        }
         // Differentiate distinct AR frames only. Bound feed-forward before filtering
         // so a relocalization or a fast wrist flick cannot build up stored velocity.
         let limit = min(speedLimit, 0.06)
@@ -137,7 +154,8 @@ struct SpatialControl {
         }
         previousTime = pose.time
         previousTarget = target
-        offset += (target - offset) * (1 - exp(-(fast ? 48.0 : 32.0) * dt))
+        if smart { offset = target }
+        else { offset += (target - offset) * (1 - exp(-(fast ? 48.0 : 32.0) * dt)) }
         // For direct pose output the phone advances its virtual trajectory.
         // Only the execution layer closes the loop on physical position.
         var error = generatePose ? offset - travel : robot + offset - actual
@@ -151,8 +169,8 @@ struct SpatialControl {
         errorMeters = magnitude(robot + offset - actual)
         if generatePose && errorMeters >= 0.10 { return nil }
         // A wider entry band prevents repeated starts from sub-millimetre noise.
-        if distance < 0.0015 + margin { correcting = false }
-        if distance > 0.0025 + margin { correcting = true }
+        if distance < (smart ? 0.00035 : 0.0015) + margin { correcting = false }
+        if distance > (smart ? 0.00075 : 0.0025) + margin { correcting = true }
         let direction = error / max(distance, 1e-9)
         let parallel = feed * direction
         let approach = parallel.x + parallel.y + parallel.z
@@ -160,9 +178,25 @@ struct SpatialControl {
         let brake = sqrt(2 * 0.35 * max(0, distance - 0.001))
         let speed = correcting ? min(limit, brake, max(0, feedback + (fast ? 0.78 : 0.60) * approach)) : 0
         let desired = direction * speed
-        let dv = desired - velocity
+        var dv = desired - velocity
+        if smart {
+            // Critical damping with implicit integration, bounded feed-forward and braking.
+            let omega = 17.0
+            let denom = pow(1 + omega * dt, 2)
+            let spring = error * (omega * omega)
+            let next = (velocity + (spring + feed * (1.4 * omega)) * dt) / denom
+            let cap = min(limit, sqrt(0.70 * distance))
+            let goal = correcting ? next * min(1, cap / max(1e-9, magnitude(next))) : .zero
+            dv = goal - velocity
+            for i in 0..<3 where locks & (1 << i) != 0 { dv[i] = 0 }
+        }
         velocity += dv * min(1, 0.35 * dt / max(magnitude(dv), 1e-9))
-        if generatePose { travel += velocity * dt }
+        if generatePose {
+            let lag = robot + travel - actual
+            let scale = trackingScale([lag.x, lag.y, lag.z], [velocity.x, velocity.y, velocity.z], limit: 0.030)
+            velocity *= scale
+            travel += velocity * dt
+        }
         let norm = velocity / speedLimit
         return [norm.x, norm.y, norm.z]
     }
