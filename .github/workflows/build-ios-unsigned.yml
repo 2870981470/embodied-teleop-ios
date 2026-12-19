@@ -29,6 +29,9 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Show project schemes
+        run: xcodebuild -list -project EmbodiedTeleop.xcodeproj
+
       - name: Build unsigned app
         run: |
           set -euo pipefail
@@ -37,12 +40,13 @@ jobs:
             -scheme EmbodiedTeleop \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            | tee xcodebuild.log
+            2>&1 | tee xcodebuild.log
           APP_PATH="build/Build/Products/Release-iphoneos/EmbodiedTeleop.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "未找到构建产物：$APP_PATH"
