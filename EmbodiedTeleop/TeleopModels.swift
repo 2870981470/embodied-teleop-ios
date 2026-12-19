@@ -1,7 +1,6 @@
 import Foundation
 
-/// 六个平移轴的顺序：从屏幕 12 点方向按顺时针排列（第一人称视角，Y/Z 符号已对调）。
-/// +X（上）→ +Z（右上）→ +Y（右下）→ −X（下）→ −Z（左下）→ −Y（左上）
+/// 轴信息：基座系 X 前、Y 左、Z 上（第一人称视角）。
 struct AxisSpec {
     let label: String
     let dim: Int
@@ -9,16 +8,11 @@ struct AxisSpec {
 }
 
 enum TeleopAxes {
-    static let clockwise: [AxisSpec] = [
-        AxisSpec(label: "+X", dim: 0, sign: 1.0),
-        AxisSpec(label: "+Z", dim: 2, sign: 1.0),
-        AxisSpec(label: "+Y", dim: 1, sign: 1.0),
-        AxisSpec(label: "−X", dim: 0, sign: -1.0),
-        AxisSpec(label: "−Z", dim: 2, sign: -1.0),
-        AxisSpec(label: "−Y", dim: 1, sign: -1.0)
-    ]
-
+    /// 左盘平面四向标识：上 +X、下 −X、左 +Y、右 −Y。
+    static let planeLabels: [String] = ["+X", "−X", "+Y", "−Y"]
     static let axisNames: [String] = ["X", "Y", "Z"]
+    /// 右杆固定补 Z 轴。
+    static let rightAxisDim: Int = 2
 
     static func axisName(_ dim: Int) -> String {
         guard dim >= 0 && dim < axisNames.count else { return "?" }
@@ -26,12 +20,11 @@ enum TeleopAxes {
     }
 }
 
-/// 左盘输出：direction 为基座系下的单位方向，magnitude 为死区/幂曲线后的权重 u_L。
+/// 左盘输出：direction 为 XY 平面内的单位方向（Z 分量为 0），magnitude 为死区/幂曲线后的权重 u_L。
 struct LeftStickOutput: Equatable {
     var direction: [Double] = [0.0, 0.0, 0.0]
     var magnitude: Double = 0.0
-    var sector: Int = -1
-    var missingAxis: Int = -1
+    var missingAxis: Int = 2
     var angleDeg: Double = 0.0
 }
 

@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// 一个页面级状态机：连接管理、遥操作会话、30Hz 上行、单按钮夹爪与回读状态。
+/// 一个页面级状态机：连接管理、遥操作会话、30Hz 上行、单按钮夹爪、IMU 与回读状态。
 final class TeleopViewModel: ObservableObject {
     // MARK: - 连接
     @Published var host: String = "192.168.1.100"
@@ -10,10 +10,12 @@ final class TeleopViewModel: ObservableObject {
     @Published var connectionText: String = "未连接"
     @Published var connected: Bool = false
 
-    // MARK: - 机械臂回读状态
+    // MARK: - 机械臂回读状态（末端基座坐标）
     @Published var fsm: String = "DISCONNECTED"
     @Published var gripperValue: Double = 0.0
-    @Published var eePos: [Double] = [0.0, 0.0, 0.0]
+    @Published var eePosBase: [Double] = [0.0, 0.0, 0.0]
+    @Published var hasEeBase: Bool = false
+    @Published var eeQuatBase: [Double]? = nil
     @Published var teleopActive: Bool = false
     @Published var teleopText: String = "未开始"
     @Published var lastError: String = ""
@@ -30,12 +32,30 @@ final class TeleopViewModel: ObservableObject {
     @Published var leftTouching: Bool = false
     @Published var rightRaw: Double = 0.0
     @Published var rightTouching: Bool = false
-    /// 右摇杆按下瞬间锁定的“补轴”维度（0=X，1=Y，2=Z），按住期间不随左盘变化。
-    @Published var rightLockedAxis: Int = 1
+    /// 右杆固定补 Z 轴（0=X，1=Y，2=Z）。
+    @Published var rightLockedAxis: Int = TeleopAxes.rightAxisDim
     @Published var attitudeNorm: [Double] = [0.0, 0.0, 0.0]
     @Published var combined = CombinedLinearOutput()
     @Published var vLinNorm: [Double] = [0.0, 0.0, 0.0]
     @Published var lastSentSeq: Int = 0
+
+    private var pitchYawNorm: [Double] = [0.0, 0.0] // [pitch, yaw]
+    private var rollRaw: Double = 0.0
+
+    // MARK: - IMU / 姿态同步
+    @Published var imuSendEnabled: Bool = false
+    @Published var imuAvailable: Bool = false
+    @Published var imuCalibrated: Bool = false
+    @Published var calibBusy: Bool = false
+    @Published var imuSyncActive: Bool = false
+
+    private let imu = ImuMotion()
+    private var latestImu: ImuSample?
+    private var imuSeq: Int = 0
+    private var qPhone0: [Double]?
+    private var qEef0: [Double]?
+    private var pendingCalibReqId: String?
+    private var calibCounter: Int = 0
 
     private let client = TeleopClient()
     private var sessionId: String = UUID().uuidString
@@ -58,6 +78,12 @@ final class TeleopViewModel: ObservableObject {
         client.onMessage = { [weak self] msg in
             self?.handleMessage(msg)
         }
+        imu.onAvailability = { [weak self] ok in
+            self?.imuAvailable = ok
+        }
+        imu.onSample = { [weak self] sample in
+            self?.handleImuSample(sample)
+        }
     }
 
     // MARK: - 连接
@@ -73,6 +99,7 @@ final class TeleopViewModel: ObservableObject {
         }
         lastError = ""
         connectionText = "连接中…"
+        imu.start()
         client.connect(url: url)
     }
 
@@ -94,6 +121,13 @@ final class TeleopViewModel: ObservableObject {
         gripperBusy = false
         gripperTarget = nil
         pendingGripperReqId = nil
+        hasEeBase = false
+        eePosBase = [0.0, 0.0, 0.0]
+        eeQuatBase = nil
+        imu.stop()
+        imuAvailable = false
+        latestImu = nil
+        clearImuCalibration()
         clearInputs()
     }
 
@@ -121,7 +155,7 @@ final class TeleopViewModel: ObservableObject {
             "type": "teleop_begin",
             "session_id": sessionId,
             "client": "ios",
-            "version": 1,
+            "version": 2,
             "ts_ms": Int(Date().timeIntervalSince1970 * 1000.0)
         ])
     }
@@ -143,6 +177,7 @@ final class TeleopViewModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         teleopActive = false
         teleopText = message
+        clearImuCalibration()
         clearInputs()
     }
 
@@ -166,16 +201,24 @@ final class TeleopViewModel: ObservableObject {
         guard teleopActive, connected else { return }
         seq += 1
         lastSentSeq = seq
-        client.send([
+        var payload: [String: Any] = [
             "type": "teleop_twist",
             "session_id": sessionId,
             "seq": seq,
             "ts_ms": Int(Date().timeIntervalSince1970 * 1000.0),
             "deadman": true,
             "frame": "base",
-            "v_lin_norm": vLinNorm,
-            "v_ang_norm": attitudeNorm
-        ])
+            "v_lin_norm": vLinNorm
+        ]
+        if imuSyncActive, let qTarget = currentImuTargetQuat() {
+            payload["v_ang_norm"] = [0.0, 0.0, 0.0]
+            payload["ori_mode"] = "imu"
+            payload["q_target"] = qTarget
+        } else {
+            payload["v_ang_norm"] = attitudeNorm
+            payload["ori_mode"] = "manual"
+        }
+        client.send(payload)
     }
 
     private func sendZeroOnce(deadman: Bool) {
@@ -190,8 +233,126 @@ final class TeleopViewModel: ObservableObject {
             "deadman": deadman,
             "frame": "base",
             "v_lin_norm": [0.0, 0.0, 0.0],
-            "v_ang_norm": [0.0, 0.0, 0.0]
+            "v_ang_norm": [0.0, 0.0, 0.0],
+            "ori_mode": "manual"
         ])
+    }
+
+    // MARK: - IMU 采样与姿态同步
+
+    private func handleImuSample(_ sample: ImuSample) {
+        latestImu = sample
+        guard imuSendEnabled, connected else { return }
+        imuSeq += 1
+        client.send([
+            "type": "imu_sample",
+            "ts_ms": sample.tsMs,
+            "seq": imuSeq,
+            "ref_frame": "xArbitraryZVertical",
+            "quat": sample.quat,
+            "rpy_deg": sample.rpyDeg,
+            "rotation_rate": sample.rotationRate,
+            "gravity": sample.gravity,
+            "user_accel": sample.userAccel
+        ])
+    }
+
+    func toggleImuSend() {
+        imuSendEnabled.toggle()
+        if imuSendEnabled {
+            imu.start()
+            if !imuAvailable {
+                lastError = "设备不支持运动传感器"
+            }
+        }
+    }
+
+    /// 姿态校准：向 PC 请求当前末端基座四元数 q_eef0，同时记录手机当前姿态 q_phone0。
+    func calibrateAttitude() {
+        guard connected else {
+            lastError = "请先连接电脑端服务"
+            return
+        }
+        guard imuAvailable, latestImu != nil else {
+            lastError = "IMU 尚未就绪，请稍后重试"
+            return
+        }
+        calibCounter += 1
+        let reqId = "calib-\(Int(Date().timeIntervalSince1970 * 1000.0))-\(calibCounter)"
+        pendingCalibReqId = reqId
+        calibBusy = true
+        imuCalibrated = false
+        lastError = ""
+        client.send([
+            "type": "teleop_imu_calib",
+            "req_id": reqId,
+            "ts_ms": Int(Date().timeIntervalSince1970 * 1000.0)
+        ])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, self.pendingCalibReqId == reqId else { return }
+            self.calibBusy = false
+            self.pendingCalibReqId = nil
+            self.lastError = "姿态校准超时，请检查 PC 端服务"
+        }
+    }
+
+    func toggleImuSync() {
+        if imuSyncActive {
+            disableImuSync()
+            return
+        }
+        guard connected else {
+            lastError = "请先连接电脑端服务"
+            return
+        }
+        guard imuAvailable, imuCalibrated, latestImu != nil else {
+            lastError = "请先完成姿态校准，再开启姿态同步"
+            return
+        }
+        imuSyncActive = true
+        rollRaw = 0.0
+        pitchYawNorm = [0.0, 0.0]
+        recomputeAttitude()
+        lastError = ""
+    }
+
+    private func disableImuSync() {
+        imuSyncActive = false
+        rollRaw = 0.0
+        pitchYawNorm = [0.0, 0.0]
+        recomputeAttitude()
+    }
+
+    private func clearImuCalibration() {
+        imuSyncActive = false
+        imuCalibrated = false
+        qPhone0 = nil
+        qEef0 = nil
+        calibBusy = false
+        pendingCalibReqId = nil
+        rollRaw = 0.0
+        pitchYawNorm = [0.0, 0.0]
+        recomputeAttitude()
+    }
+
+    private func currentImuTargetQuat() -> [Double]? {
+        guard let q0 = qPhone0, let qe = qEef0, let sample = latestImu else { return nil }
+        return QuatMath.imuTargetQuat(qPhone0: q0, qPhoneCur: sample.quat, qEef0: qe)
+    }
+
+    var imuStatusText: String {
+        if imuSyncActive { return "姿态同步: 同步中" }
+        if calibBusy { return "姿态同步: 校准中" }
+        if imuCalibrated { return "姿态同步: 已校准" }
+        return "姿态同步: 未校准"
+    }
+
+    var canToggleImuSync: Bool {
+        connected && imuAvailable && (imuCalibrated || imuSyncActive)
+    }
+
+    var rollEnabled: Bool {
+        !imuSyncActive
     }
 
     // MARK: - 前后台切换
@@ -210,10 +371,6 @@ final class TeleopViewModel: ObservableObject {
     func leftChanged(dx: Double, dyUp: Double) {
         leftTouching = true
         leftOutput = TeleopMath.left(dx: dx, dyUp: dyUp)
-        // 左盘一移动就实时更新右补轴缺失维度，不依赖右摇杆是否按下。
-        if leftOutput.magnitude > 0.0 && leftOutput.missingAxis >= 0 {
-            rightLockedAxis = leftOutput.missingAxis
-        }
         recomputeLinear()
     }
 
@@ -223,12 +380,8 @@ final class TeleopViewModel: ObservableObject {
         recomputeLinear()
     }
 
-    /// 右摇杆按下时沿用左盘当前缺失轴；左盘移动时会实时刷新该维度。
     func rightBegan() {
         rightTouching = true
-        if leftTouching && leftOutput.magnitude > 0.0 && leftOutput.missingAxis >= 0 {
-            rightLockedAxis = leftOutput.missingAxis
-        }
     }
 
     func rightChanged(_ raw: Double) {
@@ -244,19 +397,48 @@ final class TeleopViewModel: ObservableObject {
     }
 
     func attitudeChanged(dx: Double, dyUp: Double) {
-        attitudeNorm = TeleopMath.attitude(dx: dx, dyUp: dyUp)
+        guard !imuSyncActive else { return }
+        let v = TeleopMath.attitude(dx: dx, dyUp: dyUp)
+        pitchYawNorm = [v.count > 1 ? v[1] : 0.0, v.count > 2 ? v[2] : 0.0]
+        recomputeAttitude()
     }
 
     func attitudeEnded() {
-        attitudeNorm = [0.0, 0.0, 0.0]
+        pitchYawNorm = [0.0, 0.0]
+        recomputeAttitude()
+    }
+
+    func rollChanged(_ raw: Double) {
+        guard !imuSyncActive else { return }
+        rollRaw = min(max(raw, -1.0), 1.0)
+        recomputeAttitude()
+    }
+
+    func rollEnded() {
+        rollRaw = 0.0
+        recomputeAttitude()
+    }
+
+    private func recomputeAttitude() {
+        if imuSyncActive {
+            attitudeNorm = [0.0, 0.0, 0.0]
+            return
+        }
+        attitudeNorm = TeleopMath.attitudeWithRoll(
+            pitchYaw: [0.0, pitchYawNorm[0], pitchYawNorm[1]],
+            rollRaw: rollRaw
+        )
     }
 
     private func recomputeLinear() {
         let shapedRight = TeleopMath.shapeLinear(rightRaw)
-        combined = TeleopMath.combine(left: leftOutput,
-                                      rightSigned: shapedRight,
-                                      rightAxis: rightLockedAxis)
+        combined = TeleopMath.combine(left: leftOutput, rightSigned: shapedRight)
         vLinNorm = combined.vLinNorm
+    }
+
+    /// 布局编辑时调用，清空当前摇杆输入。
+    func clearAllInputs() {
+        clearInputs()
     }
 
     private func clearInputs() {
@@ -264,6 +446,8 @@ final class TeleopViewModel: ObservableObject {
         rightTouching = false
         leftOutput = LeftStickOutput()
         rightRaw = 0.0
+        rollRaw = 0.0
+        pitchYawNorm = [0.0, 0.0]
         attitudeNorm = [0.0, 0.0, 0.0]
         recomputeLinear()
     }
@@ -322,8 +506,13 @@ final class TeleopViewModel: ObservableObject {
             if let g = doubleValue(msg["gripper"]) {
                 gripperValue = min(max(g, 0.0), 1.0)
             }
-            if let ee = doubleArray(msg["ee_pos"]), ee.count >= 3 {
-                eePos = Array(ee.prefix(3))
+            // 优先读取机器人基座坐标系下的末端位置，不再显示世界系 ee_pos
+            if let base = doubleArray(msg["ee_pos_base"]), base.count >= 3 {
+                eePosBase = Array(base.prefix(3))
+                hasEeBase = true
+            }
+            if let q = doubleArray(msg["ee_quat_base"]), q.count == 4 {
+                eeQuatBase = q
             }
             syncGripperFromState()
 
@@ -350,6 +539,29 @@ final class TeleopViewModel: ObservableObject {
             if !active && teleopActive && (sid.isEmpty || sid == sessionId) {
                 let reason = msg["reason"] as? String ?? "server_stopped"
                 stopLocalTeleop(message: "遥操作已停止（\(reason)）")
+            }
+
+        case "teleop_imu_calib_ack":
+            let req = msg["req_id"] as? String
+            if let pending = pendingCalibReqId, let r = req, r != pending {
+                // 忽略过期校准回包
+                return
+            }
+            let ok = (msg["ok"] as? Bool) ?? false
+            if ok,
+               let q = doubleArray(msg["quat"]), q.count == 4,
+               let phone = latestImu?.quat {
+                qEef0 = QuatMath.normalize(q)
+                qPhone0 = QuatMath.normalize(phone)
+                imuCalibrated = true
+                calibBusy = false
+                pendingCalibReqId = nil
+                lastError = ""
+            } else {
+                imuCalibrated = false
+                calibBusy = false
+                pendingCalibReqId = nil
+                lastError = (msg["error"] as? String) ?? "姿态校准失败：IMU 未就绪或机器人状态不可用"
             }
 
         case "joint_ack":

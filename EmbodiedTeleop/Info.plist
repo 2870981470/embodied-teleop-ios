@@ -17,11 +17,13 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.2</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSMotionUsageDescription</key>
+    <string>用于读取手机 IMU 姿态，进行姿态校准与末端姿态同步遥操作</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>用于在同一局域网内连接电脑端机械臂遥操作服务</string>
     <key>NSAppTransportSecurity</key>

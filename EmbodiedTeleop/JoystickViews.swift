@@ -1,13 +1,14 @@
 import SwiftUI
 
-/// 圆形 2D 摇杆（左盘带六扇区分隔线 / 姿态摇杆带 Yaw、Pitch 四向标识）。
+/// 圆形 2D 摇杆（左盘带 XY 四向标识 / 姿态摇杆带 Yaw、Pitch 四向标识）。
 /// 回调参数为归一化坐标：dx 向右为正、dyUp 向上为正，模长已钳制在单位圆内。
 struct JoystickPad: View {
     let title: String
     let accent: Color
     let diameter: CGFloat
-    var showHex: Bool = false
+    var showPlanarLabels: Bool = false
     var showAttitudeLabels: Bool = false
+    var isEnabled: Bool = true
     var onBegan: (() -> Void)? = nil
     let onChanged: (Double, Double) -> Void
     let onEnded: () -> Void
@@ -21,7 +22,7 @@ struct JoystickPad: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(Color(red: 0.36, green: 0.40, blue: 0.47))
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
 
             ZStack {
                 Circle()
@@ -29,8 +30,8 @@ struct JoystickPad: View {
                     .overlay(
                         Circle().stroke(Color(red: 0.80, green: 0.85, blue: 0.92), lineWidth: 2)
                     )
-                if showHex {
-                    HexSectorOverlay()
+                if showPlanarLabels {
+                    PlanarAxisOverlay()
                 }
                 if showAttitudeLabels {
                     AttitudeLabelOverlay()
@@ -43,9 +44,12 @@ struct JoystickPad: View {
             }
             .frame(width: diameter, height: diameter)
             .contentShape(Rectangle())
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .allowsHitTesting(isEnabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        guard isEnabled else { return }
                         if !dragging {
                             dragging = true
                             onBegan?()
@@ -66,48 +70,43 @@ struct JoystickPad: View {
                     .onEnded { _ in
                         dragging = false
                         knobOffset = .zero
-                        onEnded()
+                        if isEnabled {
+                            onEnded()
+                        }
                     }
             )
+            .onChange(of: isEnabled) { enabled in
+                if !enabled {
+                    dragging = false
+                    knobOffset = .zero
+                }
+            }
         }
     }
 }
 
-/// 六扇区分隔线：三条过圆心的直径，从 12 点方向顺时针每 60° 一条。
-struct HexSectorOverlay: View {
+/// 左盘 XY 平面四向标识：上 +X、下 −X、左 +Y、右 −Y（第一人称）。
+struct PlanarAxisOverlay: View {
     var body: some View {
         GeometryReader { geo in
             let c = CGPoint(x: geo.size.width / 2.0, y: geo.size.height / 2.0)
             let R = min(geo.size.width, geo.size.height) / 2.0 - 8.0
-            let labelR = R * 0.78
-            let labelSize = max(CGFloat(9.0), min(CGFloat(14.0), geo.size.width * 0.075))
+            let labelR = R * 0.80
+            let labelSize = max(CGFloat(10.0), min(CGFloat(15.0), geo.size.width * 0.080))
+            let labels: [(String, CGPoint)] = [
+                ("+X", CGPoint(x: c.x, y: c.y - labelR)),
+                ("−X", CGPoint(x: c.x, y: c.y + labelR)),
+                ("+Y", CGPoint(x: c.x - labelR, y: c.y)),
+                ("−Y", CGPoint(x: c.x + labelR, y: c.y))
+            ]
             ZStack {
                 Path { p in
-                    for i in 0..<3 {
-                        let a1 = Double(i) * Double.pi / 3.0 - Double.pi / 2.0
-                        let a2 = a1 + Double.pi
-                        p.move(to: CGPoint(x: c.x + CGFloat(cos(a1)) * R,
-                                           y: c.y + CGFloat(sin(a1)) * R))
-                        p.addLine(to: CGPoint(x: c.x + CGFloat(cos(a2)) * R,
-                                              y: c.y + CGFloat(sin(a2)) * R))
-                    }
+                    p.move(to: CGPoint(x: c.x, y: c.y - R))
+                    p.addLine(to: CGPoint(x: c.x, y: c.y + R))
+                    p.move(to: CGPoint(x: c.x - R, y: c.y))
+                    p.addLine(to: CGPoint(x: c.x + R, y: c.y))
                 }
                 .stroke(Color(red: 0.77, green: 0.82, blue: 0.87), lineWidth: 1.2)
-
-                ForEach(0..<6, id: \.self) { i in
-                    let angle = Double(i) * Double.pi / 3.0
-                    Text(TeleopAxes.clockwise[i].label)
-                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
-                        .foregroundColor(Color(red: 0.27, green: 0.33, blue: 0.43))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.88))
-                        .clipShape(Capsule())
-                        .position(
-                            x: c.x + CGFloat(sin(angle)) * labelR,
-                            y: c.y - CGFloat(cos(angle)) * labelR
-                        )
-                }
 
                 Circle()
                     .stroke(
@@ -116,6 +115,17 @@ struct HexSectorOverlay: View {
                     )
                     .frame(width: R * 0.32, height: R * 0.32)
                     .position(c)
+
+                ForEach(0..<labels.count, id: \.self) { i in
+                    Text(labels[i].0)
+                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                        .foregroundColor(Color(red: 0.27, green: 0.33, blue: 0.43))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.90))
+                        .clipShape(Capsule())
+                        .position(labels[i].1)
+                }
             }
         }
         .allowsHitTesting(false)
@@ -128,13 +138,13 @@ struct AttitudeLabelOverlay: View {
         GeometryReader { geo in
             let c = CGPoint(x: geo.size.width / 2.0, y: geo.size.height / 2.0)
             let R = min(geo.size.width, geo.size.height) / 2.0 - 8.0
-            let labelSize = max(CGFloat(9.0), min(CGFloat(12.5), geo.size.width * 0.074))
+            let labelSize = max(CGFloat(8.5), min(CGFloat(12.5), geo.size.width * 0.074))
             let labelColor = Color(red: 0.48, green: 0.30, blue: 0.10)
             let items: [(String, CGPoint)] = [
                 ("Pitch +", CGPoint(x: c.x, y: c.y - R * 0.77)),
                 ("Pitch −", CGPoint(x: c.x, y: c.y + R * 0.77)),
-                ("Yaw −", CGPoint(x: c.x - R * 0.73, y: c.y)),
-                ("Yaw +", CGPoint(x: c.x + R * 0.73, y: c.y))
+                ("Yaw −", CGPoint(x: c.x - R * 0.72, y: c.y)),
+                ("Yaw +", CGPoint(x: c.x + R * 0.72, y: c.y))
             ]
             ZStack {
                 ForEach(0..<items.count, id: \.self) { i in
@@ -153,12 +163,13 @@ struct AttitudeLabelOverlay: View {
     }
 }
 
-/// 右补轴纵向摇杆：上推 = +missingAxis，下拉 = −missingAxis。
+/// 右 Z 轴纵向摇杆：上推 = +Z，下拉 = −Z。
 struct VerticalStickPad: View {
     let title: String
     let accent: Color
     let width: CGFloat
     let height: CGFloat
+    var isEnabled: Bool = true
     let onBegan: () -> Void
     let onChanged: (Double) -> Void
     let onEnded: () -> Void
@@ -191,9 +202,12 @@ struct VerticalStickPad: View {
             }
             .frame(width: width, height: height)
             .contentShape(RoundedRectangle(cornerRadius: 16))
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .allowsHitTesting(isEnabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        guard isEnabled else { return }
                         if !dragging {
                             dragging = true
                             onBegan()
@@ -211,6 +225,73 @@ struct VerticalStickPad: View {
                         onEnded()
                     }
             )
+        }
+    }
+}
+
+/// Roll 回中滑条：左右拖动输出 [-1,1]，松手立即回中归零。
+struct CenteredSlider: View {
+    let width: CGFloat
+    let accent: Color
+    var isEnabled: Bool = true
+    let onChanged: (Double) -> Void
+    let onEnded: () -> Void
+
+    @State private var knobX: CGFloat = 0
+    @State private var dragging: Bool = false
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Text("Roll · 回中")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(Color(red: 0.48, green: 0.30, blue: 0.10))
+                .lineLimit(1)
+            ZStack {
+                Capsule()
+                    .fill(Color(red: 0.94, green: 0.89, blue: 0.82))
+                    .frame(width: width, height: 8)
+                Circle()
+                    .fill(isEnabled ? accent : Color(red: 0.62, green: 0.66, blue: 0.72))
+                    .frame(width: 20, height: 20)
+                    .offset(x: knobX)
+            }
+            .frame(width: width, height: 28)
+            .contentShape(Rectangle())
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .allowsHitTesting(isEnabled)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        dragging = true
+                        let R = max(width / 2.0 - 10.0, 1.0)
+                        let dx = value.location.x - width / 2.0
+                        let clampX = min(max(dx, -R), R)
+                        knobX = clampX
+                        onChanged(Double(clampX / R))
+                    }
+                    .onEnded { _ in
+                        dragging = false
+                        knobX = 0
+                        if isEnabled {
+                            onEnded()
+                        }
+                    }
+            )
+            HStack {
+                Text("Roll −")
+                Spacer(minLength: 0)
+                Text("Roll +")
+            }
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundColor(Color(red: 0.48, green: 0.30, blue: 0.10))
+            .frame(width: width)
+        }
+        .onChange(of: isEnabled) { enabled in
+            if !enabled {
+                dragging = false
+                knobX = 0
+            }
         }
     }
 }
