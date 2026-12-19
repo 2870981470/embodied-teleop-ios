@@ -1,6 +1,6 @@
 # EmbodiedTeleop（iOS 端，第一版）
 
-SwiftUI iOS App：六扇区左摇杆（+X 朝上）、右补轴摇杆、独立姿态摇杆、单按钮夹爪，通过局域网 WebSocket 连接 PC 端 `embodied-vla-platform`。
+SwiftUI iOS App：横屏布局、XY 平面大左盘 + 右侧固定 Z 轴、姿态盘（Yaw/Pitch）+ Roll 回中滑条、自定义布局（拖动/缩放）、末端基座坐标、IMU 发送与姿态校准同步、单按钮夹爪，通过局域网 WebSocket 连接 PC 端 `embodied-vla-platform`。
 
 ## 运行要求
 
@@ -38,9 +38,13 @@ open EmbodiedTeleop.xcodeproj
 3. App 顶栏填入电脑的局域网 IP（例如 `192.168.1.100`）和端口 `8000`，点击「连接」；首次连接会弹出“本地网络”权限，请允许。
 4. 点击「开始遥操作」：PC 端会话启动后按钮变为「结束遥操作」，状态显示 `遥操作中`。
 5. 操作方式：
-   - 左手拖动**左盘**：6 等分圆盘，`+X` 在正上方，顺时针依次 `+X → +Z → +Y → −X → −Z → −Y`（盘面直接标出六轴）；每个扇区相邻两轴可组合，第三轴（提示文字中的“缺 X/Y/Z 轴”）由右摇杆补。
-   - 右手纵向**补轴**摇杆：上推 = `+缺失轴`，下拉 = `−缺失轴`。左盘一移动就实时更新右补轴维度（右侧显示 `补轴 ±X/Y/Z`）；左盘回中沿用上次缺失轴。
-   - 右手**姿态**摇杆：水平右为 `Yaw +`、左为 `Yaw −`，上为 `Pitch +`、下为 `Pitch −`，盘面带四向标识，与平移独立。
+   - 左手拖动**左盘**：XY 平面连续映射，第一人称视角 `+X` 向上、`−X` 向下、`+Y` 向左、`−Y` 向右；任意方向都能连续组合 `+X+Y`、`+X−Y`、`−X+Y`、`−X−Y`。
+   - 右手纵向 **Z 杆**：固定 Z 轴，上推 = `+Z`，下拉 = `−Z`；与左盘 XY 正交，可组合出任意三维平移方向。
+   - 右手**姿态**摇杆：水平右为 `Yaw +`、左为 `Yaw −`，上为 `Pitch +`、下为 `Pitch −`；下方 **Roll 回中滑条**左 `Roll −`、右 `Roll +`，松手自动归零。
+   - **姿态校准与同步**：点「姿态校准」获取当前末端基座姿态并记录手机姿态（初始误差为 0，不跳变）；校准后点「姿态同步」开启末端姿态跟随，开启期间手动姿态盘与 Roll 滑条置灰；结束/断开自动失校准。
+   - **IMU 发送**：独立开关 30Hz 发送 `imu_sample` 到 PC 记录 CSV（`data/teleop/imu/`），仅记录观测，不直接进入控制。
+   - **自定义布局**：点「编辑布局」后拖动左盘、姿态组、Z 杆、夹爪位置，选中后用 `− / +` 调缩放（70%–160%），本地保存，可「恢复默认」。
+   - 顶部显示 **末端基座坐标**（读取 PC 状态 `ee_pos_base`，单位 m），不再显示世界坐标。
    - **夹爪**单按钮：文案是下一步动作（`张开夹爪` / `闭合夹爪`），下方显示当前回读开度；点击后变为 `运动中…` 并禁用，按实际回读到位后恢复并翻转文案。断线/急停时按钮置灰，夹爪保持当前开度。
 6. 摇杆松手、App 退到后台、断线都会立即发零速并结束遥操作；每个 `teleop_twist` 还带 `deadman=true`，PC 端 0.2s 收不到新包也会把目标速度归零。
 7. 结束时点「结束遥操作」，到 PC 端 `data/teleop/` 查看 CSV 并绘图（见 `docs/ios-teleop.md`）。
@@ -50,12 +54,15 @@ open EmbodiedTeleop.xcodeproj
 | 文件 | 说明 |
 | --- | --- |
 | `EmbodiedTeleopApp.swift` | App 入口 |
-| `TeleopModels.swift` | 六轴定义与摇杆输出模型 |
-| `JoystickMapping.swift` | 左盘六扇区正弦插值、右补轴曲线、姿态映射、联合归一（与 PC `app/teleop/weights.py` 对齐） |
+| `TeleopModels.swift` | 轴标识与摇杆输出模型 |
+| `JoystickMapping.swift` | 左盘 XY 平面映射、Z 杆曲线、姿态与 Roll 合并、联合归一（与 PC `app/teleop/weights.py` 对齐） |
 | `TeleopClient.swift` | WebSocket 客户端（`ws://host:port/ws`，回调统一派发主线程） |
-| `TeleopViewModel.swift` | 连接、遥操作会话、30Hz 上行、夹爪单按钮与回读同步 |
-| `JoystickViews.swift` | 圆形 2D 摇杆（左盘六扇区分隔线 + 六轴标识、姿态摇杆四向标识）、纵向补轴摇杆 |
-| `ContentView.swift` | 页面布局与状态展示 |
+| `TeleopViewModel.swift` | 连接、遥操作会话、30Hz 上行、夹爪、基座坐标、IMU 发送/校准/姿态同步 |
+| `JoystickViews.swift` | 平面左盘、姿态摇杆、Roll 回中滑条、Z 杆 |
+| `LayoutStore.swift` | 自定义布局偏移/缩放与 UserDefaults 持久化 |
+| `ImuMotion.swift` | CoreMotion 30Hz 姿态采样 |
+| `QuatMath.swift` | 四元数运算与 IMU 姿态校准目标生成 |
+| `ContentView.swift` | 横屏主布局、布局编辑栏与状态展示 |
 
 ## 注意
 
