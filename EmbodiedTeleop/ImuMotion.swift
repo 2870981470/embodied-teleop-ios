@@ -9,6 +9,10 @@ final class ImuVisualState: ObservableObject {
 }
 
 struct ImuSample {
+    let time: Double
+    let filtered: [Double]
+    let locked: Bool
+    let hz: Double
     let tsMs: Double
     let quat: [Double]      // [w, x, y, z]
     let rpyDeg: [Double]    // [roll, pitch, yaw]
@@ -17,8 +21,15 @@ struct ImuSample {
     let userAccel: [Double]
 }
 
-/// CoreMotion 30Hz 设备姿态采样；仅在主线程回调。
+/// CoreMotion 100Hz 后台采样滤波，主线程接收结果。
 final class ImuMotion {
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInteractive
+        return q
+    }()
+    private var generation = 0
     private let motion = CMMotionManager()
     private(set) var running = false
     var onSample: ((ImuSample) -> Void)?
@@ -31,16 +42,24 @@ final class ImuMotion {
             return
         }
         onAvailability?(true)
-        motion.deviceMotionUpdateInterval = 1.0 / 30.0
-        motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] dm, _ in
+        motion.deviceMotionUpdateInterval = 1.0 / 100.0
+        generation += 1
+        let token = generation
+        let filter = MotionFilter()
+        motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: queue) { [weak self] dm, _ in
             guard let self = self, let dm = dm else { return }
             let q = dm.attitude.quaternion
-            let quat = QuatMath.normalize([Double(q.w), Double(q.x), Double(q.y), Double(q.z)])
+            let raw = [q.w, q.x, q.y, q.z]
+            let quat = QuatMath.normalize(raw)
             let rpy = QuatMath.quatToRPYDeg(quat)
             let rr = dm.rotationRate
             let gr = dm.gravity
             let ua = dm.userAcceleration
+            guard let filtered = filter.update(raw, time: dm.timestamp,
+                speed: QuatMath.norm([rr.x, rr.y, rr.z]),
+                acceleration: QuatMath.norm([ua.x, ua.y, ua.z])) else { return }
             let sample = ImuSample(
+                time: dm.timestamp, filtered: filtered, locked: filter.locked, hz: filter.hz,
                 tsMs: Date().timeIntervalSince1970 * 1000.0,
                 quat: quat,
                 rpyDeg: rpy,
@@ -48,7 +67,11 @@ final class ImuMotion {
                 gravity: [Double(gr.x), Double(gr.y), Double(gr.z)],
                 userAccel: [Double(ua.x), Double(ua.y), Double(ua.z)]
             )
-            self.onSample?(sample)
+            DispatchQueue.main.async {
+                guard self.running, self.generation == token,
+                      ProcessInfo.processInfo.systemUptime - sample.time < 0.12 else { return }
+                self.onSample?(sample)
+            }
         }
         running = true
     }

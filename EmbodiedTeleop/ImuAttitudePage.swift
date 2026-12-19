@@ -9,6 +9,9 @@ struct ImuAttitudePage: View {
     @ObservedObject var vm: TeleopViewModel
     @ObservedObject var visual: ImuVisualState
 
+    @GestureState private var pressing = false
+    @State private var settings = false
+
     private let ink = Color(red: 0.09, green: 0.13, blue: 0.20)
     private let muted = Color(red: 0.36, green: 0.40, blue: 0.47)
     private let cardStroke = Color(red: 0.85, green: 0.88, blue: 0.93)
@@ -45,6 +48,17 @@ struct ImuAttitudePage: View {
                     }
                     AttitudeCubeView(quat: visual.quat)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(vm.clutch ? "保持中 · 松开接管" : "按住离合")
+                        .font(.system(size: 14, weight: .bold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundColor(.white)
+                        .background(vm.clutch ? orange : ink)
+                        .cornerRadius(10)
+                        .opacity(vm.imuSyncActive ? 1 : 0.4)
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .updating($pressing) { _, state, _ in state = true })
+                        .onChange(of: pressing) { vm.setClutch($0) }
+                        .onDisappear { vm.setClutch(false) }
                 }
                 .padding(6)
                 .frame(width: cubeW)
@@ -55,7 +69,8 @@ struct ImuAttitudePage: View {
                 // MARK: 右侧读数与控制
                 VStack(alignment: .leading, spacing: compact ? 4 : 6) {
                     HStack(spacing: 6) {
-                        Text("IMU 姿态控制")
+                        Button("调参 / 记录") { settings = true }
+                            .disabled(vm.imuSyncActive)
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(ink)
                         Text(vm.imuSyncActive ? "实时控制: 开" : "实时控制: 关")
@@ -68,7 +83,7 @@ struct ImuAttitudePage: View {
                                         : Color(red: 0.95, green: 0.96, blue: 0.98))
                             .cornerRadius(7)
                         Spacer(minLength: 2)
-                        Text("连接:\(vm.connectionText) · \(vm.fsm) · \(vm.teleopText)")
+                        Text(vm.diagnostics)
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundColor(muted)
                             .lineLimit(1)
@@ -109,7 +124,7 @@ struct ImuAttitudePage: View {
                             .stroke(Color(red: 0.99, green: 0.73, blue: 0.45), lineWidth: 1))
                         .foregroundColor(Color(red: 0.60, green: 0.20, blue: 0.07))
                         .cornerRadius(10)
-                        .disabled(vm.calibBusy || !vm.connected || !vm.imuAvailable)
+                        .disabled(vm.imuSyncActive || vm.calibBusy || !vm.connected || !vm.imuAvailable)
                         .opacity((vm.connected && vm.imuAvailable && !vm.calibBusy) ? 1.0 : 0.5)
 
                         Button(action: { vm.toggleImuSync() }) {
@@ -135,31 +150,68 @@ struct ImuAttitudePage: View {
                         .minimumScaleFactor(0.65)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Text("流程：保持手机与末端当前姿态 → 姿态校准 → 开启实时姿态控制。\n开启后 30Hz 发送 q_target（PC 限幅执行）；返回主控自动关闭同步。")
-                        .font(.system(size: 9.5))
-                        .foregroundColor(muted)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.65)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: vm.tapGripper) {
+                        HStack {
+                            Text(vm.gripperButtonTitle).bold()
+                            Text(vm.connected ? vm.gripperStatusText : "未连接").font(.caption)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(vm.gripperNextAction == "open" ? blue : teal)
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!vm.canOperateGripper)
+                    .opacity(vm.canOperateGripper ? 1 : 0.5)
                 }
                 .padding(.vertical, 2)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+        .sheet(isPresented: $settings) {
+            NavigationStack {
+                Form {
+                    Section("同步关闭后可调整 · 锁定基座旋转向量分量") {
+                        Picker("灵敏度", selection: $vm.gain) {
+                            Text("精细 ×0.35").tag(0.35)
+                            Text("标准 ×1").tag(1.0)
+                            Text("快速 ×1.3").tag(1.3)
+                        }.pickerStyle(.segmented)
+                        ForEach(0..<3, id: \.self) { i in
+                            Toggle(["锁定 X", "锁定 Y", "锁定 Z"][i], isOn: Binding(
+                                get: { vm.locks & (1 << i) != 0 },
+                                set: { enabled in
+                                    let bit = 1 << i
+                                    vm.locks = enabled ? vm.locks | bit : vm.locks & ~bit
+                                }))
+                        }
+                    }.disabled(vm.imuSyncActive)
+                    Section("本地采样 · 最多 6000 帧") {
+                        Button(vm.recording ? "停止记录" : "开始新记录") { vm.toggleRecording() }
+                        if let url = vm.recordURL { ShareLink(item: url) }
+                    }
+                }
+                .navigationTitle("姿态设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { settings = false } }
+            }
+        }
     }
 
     private var statusHint: String {
+        if !vm.lastError.isEmpty { return vm.lastError }
+        if vm.clutch { return "保持上一帧目标，可操作夹爪。松开时请稳住手机。" }
         if vm.imuSyncActive && !vm.teleopActive {
             return "实时姿态控制已开启，但遥操作尚未开始：请点顶栏「开始遥操作」后才会发送控制命令。"
         }
         if !vm.imuCalibrated {
             return "未校准：当前显示手机原始姿态。开启控制前必须先姿态校准，避免末端跳转。"
         }
-        return "已校准：校准瞬间目标误差为 0，不跳变；移动手机即可实时发送末端姿态目标。"
+        return "已校准 · 按住离合可调整握姿，关闭同步后需重新校准。"
     }
 
     private var statusHintColor: Color {
-        if vm.imuSyncActive && !vm.teleopActive { return orange }
+        if !vm.lastError.isEmpty || (vm.imuSyncActive && !vm.teleopActive) { return orange }
         if !vm.imuCalibrated { return orange }
         return teal
     }

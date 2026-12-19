@@ -57,6 +57,80 @@ final class TeleopViewModel: ObservableObject {
     @Published var calibBusy: Bool = false
     @Published var imuSyncActive: Bool = false
 
+    @Published private(set) var clutch = false
+    @Published var gain = UserDefaults.standard.double(forKey: "imuGain").clampedGain {
+        didSet { UserDefaults.standard.set(gain, forKey: "imuGain") }
+    }
+    @Published var locks = UserDefaults.standard.integer(forKey: "imuLocks") {
+        didSet { UserDefaults.standard.set(locks, forKey: "imuLocks") }
+    }
+    @Published private(set) var recording = false
+    @Published private(set) var recordURL: URL?
+    private var exportID = UUID()
+    private var rows: [String] = []
+
+    func toggleRecording() {
+        recording.toggle()
+        if recording {
+            exportID = UUID()
+            rows.removeAll()
+            recordURL = nil
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("imu-\(UUID()).csv")
+        let frames = rows
+        let id = exportID
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result {
+                let header = "time,w,x,y,z,speed,acceleration,fw,fx,fy,fz,active,tw,tx,ty,tz\n"
+                try (header + frames.joined(separator: "\n")).write(to: url, atomically: true, encoding: .utf8)
+                return url
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.exportID == id else { return }
+                switch result {
+                case .success(let file): self.recordURL = file
+                case .failure(let error): self.lastError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private var trajectory = AttitudeTrajectory(QuatMath.identity)
+    private var lastTick = 0.0
+    private var nextRaw = 0.0
+    private var tapUntil = 0.0
+    private var stationary: [ImuSample] = []
+    private var calibrationPhone: [Double]?
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+    private var fresh: ImuSample? {
+        guard let sample = latestImu, now - sample.time < 0.12 else { return nil }
+        return sample
+    }
+    var diagnostics: String {
+        guard let sample = fresh else { return "等待 IMU" }
+        let mode = clutch ? "离合保持" : (sample.locked ? "静止" : "运动")
+        return String(format: "%.0f Hz · %.1f°/s · ", sample.hz,
+                      QuatMath.norm(sample.rotationRate) * 180 / .pi) + mode
+    }
+
+    func setClutch(_ held: Bool) {
+        guard imuSyncActive, held != clutch else { return }
+        clutch = held
+        trajectory = AttitudeTrajectory(trajectory.output)
+        if !held {
+            guard let sample = fresh else { invalidateMotion(); return }
+            qPhone0 = sample.filtered
+            qEef0 = trajectory.output
+            lastTick = 0
+        }
+    }
+
+    private func invalidateMotion() {
+        clearImuCalibration()
+        lastError = "IMU 数据中断，请重新校准"
+    }
+
     private let imu = ImuMotion()
     /// 独立 IMU 姿态窗口订阅的可视化状态（不触发主界面重绘）。
     let imuVisual = ImuVisualState()
@@ -141,6 +215,8 @@ final class TeleopViewModel: ObservableObject {
         hasEeBase = false
         eePosBase = [0.0, 0.0, 0.0]
         eeQuatBase = nil
+        if recording { toggleRecording() }
+        stationary.removeAll()
         imu.stop()
         imuAvailable = false
         latestImu = nil
@@ -229,7 +305,26 @@ final class TeleopViewModel: ObservableObject {
             "frame": "base",
             "v_lin_norm": vLinNorm
         ]
-        if imuSyncActive, let qTarget = currentImuTargetQuat() {
+        if imuSyncActive {
+            let tick = now
+            guard let sample = fresh, let phone = qPhone0, let base = qEef0,
+                  lastTick == 0 || tick - lastTick < 0.12 else {
+                invalidateMotion()
+                sendZeroOnce(deadman: true)
+                return
+            }
+            if !clutch && abs(QuatMath.dot(phone, sample.filtered)) < 0.10 {
+                clearImuCalibration()
+                lastError = "手机旋转接近半圈，请重新校准"
+                sendZeroOnce(deadman: true)
+                return
+            }
+            if !clutch && tick >= tapUntil && lastTick > 0 {
+                trajectory.advance(phone: sample.filtered, reference: phone, base: base,
+                                   gain: gain, locks: locks, elapsed: tick - lastTick)
+            }
+            lastTick = tick
+            let qTarget = trajectory.output
             payload["v_ang_norm"] = [0.0, 0.0, 0.0]
             payload["ori_mode"] = "imu"
             payload["q_target"] = qTarget
@@ -260,13 +355,36 @@ final class TeleopViewModel: ObservableObject {
     // MARK: - IMU 采样与姿态同步
 
     private func handleImuSample(_ sample: ImuSample) {
+        if let previous = latestImu, sample.time - previous.time > 0.12 {
+            stationary.removeAll()
+            if imuCalibrated || calibBusy { invalidateMotion() }
+        }
         latestImu = sample
+        if recording {
+            var values = [sample.time] + sample.quat
+            values.append(QuatMath.norm(sample.rotationRate))
+            values.append(QuatMath.norm(sample.userAccel))
+            values += sample.filtered
+            values.append(imuSyncActive ? 1 : 0)
+            values += trajectory.output
+            rows.append(values.map { String($0) }.joined(separator: ","))
+            if rows.count >= 6000 { toggleRecording() }
+        }
+        if sample.locked {
+            stationary.append(sample)
+            if stationary.count > 12 { stationary.removeFirst() }
+        } else {
+            stationary.removeAll()
+            if calibBusy { calibrationPhone = nil }
+        }
         // 独立 IMU 窗口可视化：约 25Hz 刷新，不发布到主 ViewModel 的 @Published 字段
         if sample.tsMs - lastVisualPublishMs >= 40.0 || lastVisualPublishMs == 0.0 {
             lastVisualPublishMs = sample.tsMs
             publishImuVisual(sample.quat)
         }
-        guard imuSendEnabled, connected else { return }
+        guard imuSendEnabled, connected, sample.time >= nextRaw else { return }
+        nextRaw = max(sample.time, nextRaw + 1.0 / 30)
+        if nextRaw == sample.time { nextRaw += 1.0 / 30 }
         imuSeq += 1
         client.send([
             "type": "imu_sample",
@@ -310,6 +428,17 @@ final class TeleopViewModel: ObservableObject {
             lastError = "IMU 尚未就绪，请稍后重试"
             return
         }
+        guard !imuSyncActive, !calibBusy, fresh != nil, stationary.count >= 6 else {
+            lastError = "请先关闭同步并稳住手机约半秒，再校准"
+            return
+        }
+        clearImuCalibration()
+        var mean = stationary[0].quat
+        for (i, sample) in stationary.enumerated().dropFirst() {
+            let step = rotationError(sample.quat, mean).map { $0 / Double(i + 1) }
+            mean = QuatMath.mul(QuatMath.exp(step), mean)
+        }
+        calibrationPhone = mean
         calibCounter += 1
         let reqId = "calib-\(Int(Date().timeIntervalSince1970 * 1000.0))-\(calibCounter)"
         pendingCalibReqId = reqId
@@ -342,6 +471,9 @@ final class TeleopViewModel: ObservableObject {
             lastError = "请先完成姿态校准，再开启姿态同步"
             return
         }
+        guard let base = qEef0, fresh != nil else { invalidateMotion(); return }
+        trajectory = AttitudeTrajectory(base)
+        lastTick = 0
         imuSyncActive = true
         rollRaw = 0.0
         pitchYawNorm = [0.0, 0.0]
@@ -350,17 +482,12 @@ final class TeleopViewModel: ObservableObject {
     }
 
     private func disableImuSync() {
-        imuSyncActive = false
-        rollRaw = 0.0
-        pitchYawNorm = [0.0, 0.0]
-        recomputeAttitude()
+        clearImuCalibration()
     }
 
     /// 切换回主控页时调用：自动关闭 IMU 姿态同步，恢复手动姿态控制。
     func stopImuSyncForPageSwitch() {
-        if imuSyncActive {
-            disableImuSync()
-        }
+        if imuSyncActive || calibBusy || imuCalibrated { clearImuCalibration() }
     }
 
     /// 供 IMU 独立窗口展示当前将发送的末端目标姿态。
@@ -369,6 +496,8 @@ final class TeleopViewModel: ObservableObject {
     }
 
     private func clearImuCalibration() {
+        clutch = false
+        calibrationPhone = nil
         imuSyncActive = false
         imuCalibrated = false
         qPhone0 = nil
@@ -387,8 +516,8 @@ final class TeleopViewModel: ObservableObject {
     }
 
     private func currentImuTargetQuat() -> [Double]? {
-        guard let q0 = qPhone0, let qe = qEef0, let sample = latestImu else { return nil }
-        return QuatMath.imuTargetQuat(qPhone0: q0, qPhoneCur: sample.quat, qEef0: qe)
+        guard imuCalibrated, fresh != nil else { return nil }
+        return imuSyncActive ? trajectory.output : qEef0
     }
 
     var imuStatusText: String {
@@ -535,6 +664,11 @@ final class TeleopViewModel: ObservableObject {
 
     func tapGripper() {
         guard canOperateGripper else { return }
+        if imuSyncActive {
+            tapUntil = now + 0.10
+            trajectory = AttitudeTrajectory(trajectory.output)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let action = gripperNextAction
         let target = action == "open" ? 1.0 : 0.0
         gripperCounter += 1
@@ -613,14 +747,13 @@ final class TeleopViewModel: ObservableObject {
 
         case "teleop_imu_calib_ack":
             let req = msg["req_id"] as? String
-            if let pending = pendingCalibReqId, let r = req, r != pending {
-                // 忽略过期校准回包
-                return
-            }
+            guard let pending = pendingCalibReqId, req == pending else { return }
             let ok = (msg["ok"] as? Bool) ?? false
             if ok,
                let q = doubleArray(msg["quat"]), q.count == 4,
-               let phone = latestImu?.quat {
+               (0.9...1.1).contains(QuatMath.norm(q)),
+               let phone = calibrationPhone, let sample = fresh, sample.locked,
+               QuatMath.norm(rotationError(sample.quat, phone)) < 0.01 {
                 qEef0 = QuatMath.normalize(q)
                 qPhone0 = QuatMath.normalize(phone)
                 imuCalibrated = true
@@ -679,6 +812,7 @@ final class TeleopViewModel: ObservableObject {
     private func syncGripperFromState() {
         guard gripperBusy else { return }
         if let target = gripperTarget, abs(gripperValue - target) <= 0.06 {
+            UISelectionFeedbackGenerator().selectionChanged()
             finishGripperCommand()
             return
         }
@@ -743,4 +877,7 @@ final class TeleopViewModel: ObservableObject {
         }
         return nil
     }
+}
+private extension Double {
+    var clampedGain: Double { (0.2...1.5).contains(self) ? self : 1 }
 }

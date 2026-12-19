@@ -41,7 +41,7 @@ open EmbodiedTeleop.xcodeproj
    - 左手拖动**左盘**：XY 平面连续映射，第一人称视角 `+X` 向上、`−X` 向下、`−Y` 向左、`+Y` 向右；任意方向都能连续组合 `+X+Y`、`+X−Y`、`−X+Y`、`−X−Y`。距离 `±X / ±Y` 轴中心左右 `±5°` 内只输出纯单轴（另一轴严格为 0），`5°–10°` 平滑过渡到组合方向，避免想走单轴时带出另一轴。
    - 右手纵向 **Z 杆**：固定 Z 轴，上推 = `+Z`，下拉 = `−Z`；与左盘 XY 正交，可组合出任意三维平移方向。
    - 右手**姿态**摇杆：水平右为 `Yaw +`、左为 `Yaw −`，上为 `Pitch +`、下为 `Pitch −`；下方 **Roll 回中滑条**左 `Roll −`、右 `Roll +`，松手自动归零。主控页姿态盘用于手动姿态控制。
-   - **IMU 姿态窗口**：点顶栏「IMU姿态」进入独立窗口，左侧实时 3D 可视化手机姿态，右侧显示 `Roll / Pitch / Yaw` 与末端目标 `q_target`。先保持手机与末端当前姿态点「姿态校准」（初始误差为 0，不跳变），再点「开启实时姿态控制」，即以 30Hz 发送 `ori_mode=imu` 与 `q_target`；点击「返回主控」自动关闭姿态同步并恢复手动姿态控制。窗口内会提示是否需要先点顶栏「开始遥操作」。
+   - **IMU 姿态窗口**：点顶栏「IMU姿态」进入独立窗口，左侧实时 3D 可视化手机姿态，右侧显示 `Roll / Pitch / Yaw` 与末端目标 `q_target`。先保持手机与末端当前姿态点「姿态校准」，再点「开启实时姿态控制」，即以 30Hz 发送 `ori_mode=imu` 与 `q_target`；点击「返回主控」自动关闭姿态同步并恢复手动姿态控制。窗口内会提示是否需要先点顶栏「开始遥操作」。
    - **IMU 发送**：顶栏独立开关 30Hz 发送 `imu_sample` 到 PC 记录 CSV（`data/teleop/imu/`），仅记录观测，不直接进入控制。
    - **自定义布局**：点「编辑布局」后拖动左盘、姿态组、Z 杆、夹爪位置，选中后用 `− / +` 调缩放（70%–160%），本地保存，可「恢复默认」。
    - 顶部显示 **末端基座坐标**（读取 PC 状态 `ee_pos_base`，单位 m），不再显示世界坐标。
@@ -60,7 +60,7 @@ open EmbodiedTeleop.xcodeproj
 | `TeleopViewModel.swift` | 连接、遥操作会话、30Hz 上行、夹爪、基座坐标、IMU 发送/校准/姿态同步 |
 | `JoystickViews.swift` | 平面左盘、姿态摇杆、Roll 回中滑条、Z 杆 |
 | `LayoutStore.swift` | 自定义布局偏移/缩放与 UserDefaults 持久化 |
-| `ImuMotion.swift` | CoreMotion 30Hz 姿态采样与独立可视化状态 `ImuVisualState` |
+| `ImuMotion.swift` | CoreMotion 100Hz 后台姿态采样与独立可视化状态 `ImuVisualState` |
 | `QuatMath.swift` | 四元数运算、基座系相对旋转、IMU 姿态校准目标生成与 3D 旋转矩阵 |
 | `ImuAttitudePage.swift` | 独立 IMU 姿态窗口：3D 手机姿态可视化、RPY 读数、校准与实时控制开关 |
 | `ContentView.swift` | 横屏主布局、主控/IMU 窗口切换、布局编辑栏与状态展示 |
@@ -131,3 +131,16 @@ git config --global user.email "你的邮箱"
 - 若 Sideloadly 报 bundle id 冲突或无法注册：在 Sideloadly 高级选项里把 Bundle ID 改成 `com.你的拼音.embodiedteleop`；或修改本目录 `project.yml` 的 `PRODUCT_BUNDLE_IDENTIFIER` 后重新推送构建。
 - iOS 必须为 16.0 或更高；App 显示名为“具身遥操作”。
 - 如果 GitHub Actions 提示 `macos-15` 不可用，把 workflow 里的 `runs-on: macos-15` 改成 `macos-14` 再推送。
+## IMU 跟随与回放
+
+进入 IMU 页，在「调参 / 记录」选择增益和基座旋转向量锁定分量，可提前开始记录。稳持手机约半秒，保持机械臂静止，校准后开启遥操作与同步。先在仿真环境核对三个轴向。按住左侧离合保持目标，调整握姿并稳住后松开，右侧夹爪可独立操作。保持目标期间实际末端仍可能追赶目标。关闭同步或离开页面后重新校准。
+
+采样请求 100 Hz，发送 30 Hz。常规轨迹限速 1.2 rad/s，限加速度 6 rad/s²，离合和夹爪点击时立即保持，点击暂停约 100 ms。手机相对基准旋转接近半圈、数据或发送间隔超过 120 ms 时撤销同步。参数为初始值，仍需实机整定。关闭同步后可停止记录并分享临时 CSV，最多 6000 帧。active 标记同步开关，末四列为采样时的目标快照，不代表机械臂实测姿态。
+
+在 Mac 的 ios/EmbodiedTeleop 目录运行以下命令。第二次执行可选，使用导出的文件回放滤波器，前 100 帧用于预热。
+
+```sh
+swiftc EmbodiedTeleop/QuatMath.swift EmbodiedTeleop/ImuControl.swift Tests/main.swift -o /tmp/imu-check
+/tmp/imu-check
+/tmp/imu-check capture.csv
+```
