@@ -85,7 +85,7 @@ struct JoystickPad: View {
     }
 }
 
-/// 左盘 XY 平面四向标识：上 +X、下 −X、左 +Y、右 −Y（第一人称）。
+/// 左盘 XY 平面四向标识：上 +X、下 −X、左 −Y、右 +Y（第一人称）。
 struct PlanarAxisOverlay: View {
     var body: some View {
         GeometryReader { geo in
@@ -96,8 +96,8 @@ struct PlanarAxisOverlay: View {
             let labels: [(String, CGPoint)] = [
                 ("+X", CGPoint(x: c.x, y: c.y - labelR)),
                 ("−X", CGPoint(x: c.x, y: c.y + labelR)),
-                ("+Y", CGPoint(x: c.x - labelR, y: c.y)),
-                ("−Y", CGPoint(x: c.x + labelR, y: c.y))
+                ("−Y", CGPoint(x: c.x - labelR, y: c.y)),
+                ("+Y", CGPoint(x: c.x + labelR, y: c.y))
             ]
             ZStack {
                 Path { p in

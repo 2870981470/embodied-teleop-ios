@@ -1,10 +1,16 @@
 import SwiftUI
 
+private enum TeleopPage {
+    case control
+    case imu
+}
+
 struct ContentView: View {
     @StateObject private var vm = TeleopViewModel()
     @StateObject private var layout = LayoutStore()
     @Environment(\.scenePhase) private var scenePhase
     @State private var dragOrigins: [LayoutItem: CGSize] = [:]
+    @State private var page: TeleopPage = .control
 
     private let bg = Color(red: 0.96, green: 0.97, blue: 0.98)
     private let ink = Color(red: 0.09, green: 0.13, blue: 0.20)
@@ -33,8 +39,12 @@ struct ContentView: View {
     private func landscapeRoot(size: CGSize) -> some View {
         VStack(spacing: 4) {
             landscapeHeader
-            GeometryReader { canvas in
-                controlCanvas(size: canvas.size)
+            if page == .control {
+                GeometryReader { canvas in
+                    controlCanvas(size: canvas.size)
+                }
+            } else {
+                ImuAttitudePage(vm: vm, visual: vm.imuVisual)
             }
             footer
         }
@@ -49,6 +59,20 @@ struct ContentView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(ink)
                     .fixedSize()
+                Button(page == .control ? "IMU姿态" : "返回主控") {
+                    switchPage()
+                }
+                .font(.system(size: 10.5, weight: .bold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(page == .control
+                            ? Color(red: 0.91, green: 0.94, blue: 1.0)
+                            : Color.white)
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(page == .control ? blue.opacity(0.45) : cardStroke, lineWidth: 1))
+                .foregroundColor(blue)
+                .cornerRadius(8)
+                .fixedSize()
                 badge("链路", vm.connectionText, color: vm.connected ? .green : muted)
                 badge("机械臂", vm.fsm, color: fsmColor)
                 badge("遥操作", vm.teleopText, color: vm.teleopActive ? .green : muted)
@@ -113,28 +137,18 @@ struct ContentView: View {
                 .foregroundColor(vm.imuSendEnabled ? teal : ink)
                 .cornerRadius(8)
 
-                Button(vm.calibBusy ? "校准中…" : (vm.imuCalibrated ? "重新校准" : "姿态校准")) {
-                    vm.calibrateAttitude()
+                if page == .control {
+                    Button(layout.editing ? "完成布局" : "编辑布局") {
+                        toggleLayoutEditing()
+                    }
+                    .font(.system(size: 10.5, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .background(layout.editing ? Color(red: 0.90, green: 0.94, blue: 1.0) : Color.white)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
+                    .foregroundColor(blue)
+                    .cornerRadius(8)
                 }
-                .font(.system(size: 10.5, weight: .bold))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
-                .background(Color(red: 1.0, green: 0.97, blue: 0.93))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.99, green: 0.73, blue: 0.45), lineWidth: 1))
-                .foregroundColor(Color(red: 0.60, green: 0.20, blue: 0.07))
-                .cornerRadius(8)
-                .disabled(vm.calibBusy || !vm.connected)
-
-                Button(layout.editing ? "完成布局" : "编辑布局") {
-                    toggleLayoutEditing()
-                }
-                .font(.system(size: 10.5, weight: .bold))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
-                .background(layout.editing ? Color(red: 0.90, green: 0.94, blue: 1.0) : Color.white)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
-                .foregroundColor(blue)
-                .cornerRadius(8)
 
                 Button(vm.teleopActive ? "结束遥操作" : "开始遥操作") {
                     vm.toggleTeleop()
@@ -158,6 +172,17 @@ struct ContentView: View {
         } else {
             vm.clearAllInputs()
             layout.editing = true
+        }
+    }
+
+    private func switchPage() {
+        vm.clearAllInputs()
+        if page == .control {
+            layout.editing = false
+            page = .imu
+        } else {
+            vm.stopImuSyncForPageSwitch()
+            page = .control
         }
     }
 
@@ -193,7 +218,7 @@ struct ContentView: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.65)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("左盘 XY 平面组合\n右杆固定 Z 轴\n姿态同步需先校准")
+                Text("左盘 XY 平面组合\n单轴区 ±5° · 右杆固定 Z\nIMU 姿态见顶部窗口")
                     .font(.system(size: 9.5))
                     .foregroundColor(muted.opacity(0.9))
                     .lineLimit(3)
@@ -245,18 +270,6 @@ struct ContentView: View {
                             vm.rollEnded()
                         }
                     )
-                    Button(vm.imuSyncActive ? "姿态同步: 开" : (vm.imuCalibrated ? "姿态同步: 待开" : "姿态同步: 需校准")) {
-                        vm.toggleImuSync()
-                    }
-                    .font(.system(size: 10.5, weight: .bold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(vm.imuSyncActive ? Color(red: 0.86, green: 0.95, blue: 0.92) : Color.white)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
-                    .foregroundColor(vm.imuSyncActive ? teal : muted)
-                    .cornerRadius(8)
-                    .disabled(!vm.canToggleImuSync)
-                    .opacity(vm.canToggleImuSync || vm.imuSyncActive ? 1.0 : 0.55)
                 }
             }
 
@@ -474,7 +487,7 @@ struct ContentView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text("死区 12% · 30Hz 上行 · 左盘 XY + 右杆 Z · IMU 仅记录不直接驱动")
+            Text("死区 12% · 30Hz 上行 · 左盘 XY + 右杆 Z · 单轴区 ±5° · IMU 姿态控制在独立窗口")
                 .font(.system(size: 9.5))
                 .foregroundColor(muted)
                 .lineLimit(1)

@@ -116,17 +116,12 @@ enum QuatMath {
         return [roll * k, pitch * k, yaw * k]
     }
 
-    /// 姿态矫正后的绝对目标姿态：
+    /// 姿态矫正后的基座系相对旋转（不叠加末端初始姿态）：
     /// 用校准时手机朝向建立“前向 = 基座 X、左向 = 基座 Y、上 = 基座 Z”的水平参考系，
-    /// 把手机相对校准时刻的旋转换算到基座系，再左乘到末端基座姿态 qEef0 上。
-    /// 校准时 qPhoneCur == qPhone0，返回 qEef0，初始误差为 0，不会跳变。
-    static func imuTargetQuat(qPhone0: [Double],
-                              qPhoneCur: [Double],
-                              qEef0: [Double],
-                              maxDeltaRad: Double = 1.4) -> [Double] {
+    /// 把手机相对校准时刻的旋转换算到基座系；校准时返回单位四元数。
+    static func imuBaseDeltaQuat(qPhone0: [Double], qPhoneCur: [Double]) -> [Double] {
         let q0 = normalize(qPhone0)
         let qc = normalize(qPhoneCur)
-        let qe = normalize(qEef0)
         let qRel = mul(qc, conj(q0))
 
         // 手机屏幕法向 -Z 为“用户朝向机器人的前向”，投影到水平面得到基座 X
@@ -147,7 +142,18 @@ enum QuatMath {
             [xh[2], yh[2], zAxis[2]]
         ]
         let qR = quatFromMatrix(rows) // base -> ref
-        let qDelta = mul(mul(conj(qR), qRel), qR) // 基座系下的相对旋转
+        return mul(mul(conj(qR), qRel), qR) // 基座系下的相对旋转
+    }
+
+    /// 姿态矫正后的绝对目标姿态：
+    /// 把基座系相对旋转左乘到末端基座姿态 qEef0 上。
+    /// 校准时 qPhoneCur == qPhone0，相对旋转为单位四元数，返回 qEef0，初始误差为 0，不会跳变。
+    static func imuTargetQuat(qPhone0: [Double],
+                              qPhoneCur: [Double],
+                              qEef0: [Double],
+                              maxDeltaRad: Double = 1.4) -> [Double] {
+        let qe = normalize(qEef0)
+        let qDelta = imuBaseDeltaQuat(qPhone0: qPhone0, qPhoneCur: qPhoneCur)
         var rv = rotVec(qDelta)
         let n = norm(rv)
         if n > maxDeltaRad && n > 1e-9 {
@@ -155,5 +161,16 @@ enum QuatMath {
         }
         let qClamped = exp(rv)
         return mul(qClamped, qe)
+    }
+
+    /// 四元数 → 3×3 旋转矩阵（行优先），用于 3D 姿态可视化。
+    static func rotationMatrix(_ q: [Double]) -> [[Double]] {
+        let qn = normalize(q)
+        let w = qn[0], x = qn[1], y = qn[2], z = qn[3]
+        return [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)]
+        ]
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 轴信息：基座系 X 前、Y 左、Z 上（第一人称视角）。
+/// 轴信息：基座系 X 前、Y 右、Z 上（第一人称视角）。
 struct AxisSpec {
     let label: String
     let dim: Int
@@ -8,8 +8,8 @@ struct AxisSpec {
 }
 
 enum TeleopAxes {
-    /// 左盘平面四向标识：上 +X、下 −X、左 +Y、右 −Y。
-    static let planeLabels: [String] = ["+X", "−X", "+Y", "−Y"]
+    /// 左盘平面四向标识：上 +X、下 −X、左 −Y、右 +Y。
+    static let planeLabels: [String] = ["+X", "−X", "−Y", "+Y"]
     static let axisNames: [String] = ["X", "Y", "Z"]
     /// 右杆固定补 Z 轴。
     static let rightAxisDim: Int = 2

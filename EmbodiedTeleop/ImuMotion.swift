@@ -1,5 +1,12 @@
 import Foundation
 import CoreMotion
+import Combine
+
+/// IMU 独立窗口的可视化状态，与主 ViewModel 的发布字段隔离，
+/// 仅让姿态窗口以约 25Hz 刷新，避免主界面整页频繁重绘。
+final class ImuVisualState: ObservableObject {
+    @Published var quat: [Double] = QuatMath.identity
+}
 
 struct ImuSample {
     let tsMs: Double

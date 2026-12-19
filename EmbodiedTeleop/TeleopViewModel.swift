@@ -50,12 +50,15 @@ final class TeleopViewModel: ObservableObject {
     @Published var imuSyncActive: Bool = false
 
     private let imu = ImuMotion()
+    /// 独立 IMU 姿态窗口订阅的可视化状态（不触发主界面重绘）。
+    let imuVisual = ImuVisualState()
     private var latestImu: ImuSample?
     private var imuSeq: Int = 0
     private var qPhone0: [Double]?
     private var qEef0: [Double]?
     private var pendingCalibReqId: String?
     private var calibCounter: Int = 0
+    private var lastVisualPublishMs: Double = 0.0
 
     private let client = TeleopClient()
     private var sessionId: String = UUID().uuidString
@@ -127,7 +130,9 @@ final class TeleopViewModel: ObservableObject {
         imu.stop()
         imuAvailable = false
         latestImu = nil
+        lastVisualPublishMs = 0.0
         clearImuCalibration()
+        imuVisual.quat = QuatMath.identity
         clearInputs()
     }
 
@@ -242,6 +247,11 @@ final class TeleopViewModel: ObservableObject {
 
     private func handleImuSample(_ sample: ImuSample) {
         latestImu = sample
+        // 独立 IMU 窗口可视化：约 25Hz 刷新，不发布到主 ViewModel 的 @Published 字段
+        if sample.tsMs - lastVisualPublishMs >= 40.0 || lastVisualPublishMs == 0.0 {
+            lastVisualPublishMs = sample.tsMs
+            publishImuVisual(sample.quat)
+        }
         guard imuSendEnabled, connected else { return }
         imuSeq += 1
         client.send([
@@ -255,6 +265,15 @@ final class TeleopViewModel: ObservableObject {
             "gravity": sample.gravity,
             "user_accel": sample.userAccel
         ])
+    }
+
+    /// 已校准时显示“基座系下相对校准基准的手机姿态”，未校准时显示手机原始姿态。
+    private func publishImuVisual(_ phoneQuat: [Double]) {
+        if let q0 = qPhone0 {
+            imuVisual.quat = QuatMath.imuBaseDeltaQuat(qPhone0: q0, qPhoneCur: phoneQuat)
+        } else {
+            imuVisual.quat = QuatMath.normalize(phoneQuat)
+        }
     }
 
     func toggleImuSend() {
@@ -323,6 +342,18 @@ final class TeleopViewModel: ObservableObject {
         recomputeAttitude()
     }
 
+    /// 切换回主控页时调用：自动关闭 IMU 姿态同步，恢复手动姿态控制。
+    func stopImuSyncForPageSwitch() {
+        if imuSyncActive {
+            disableImuSync()
+        }
+    }
+
+    /// 供 IMU 独立窗口展示当前将发送的末端目标姿态。
+    func imuTargetQuatNow() -> [Double]? {
+        currentImuTargetQuat()
+    }
+
     private func clearImuCalibration() {
         imuSyncActive = false
         imuCalibrated = false
@@ -333,6 +364,12 @@ final class TeleopViewModel: ObservableObject {
         rollRaw = 0.0
         pitchYawNorm = [0.0, 0.0]
         recomputeAttitude()
+        lastVisualPublishMs = 0.0
+        if let sample = latestImu {
+            publishImuVisual(sample.quat)
+        } else {
+            imuVisual.quat = QuatMath.identity
+        }
     }
 
     private func currentImuTargetQuat() -> [Double]? {
@@ -557,6 +594,8 @@ final class TeleopViewModel: ObservableObject {
                 calibBusy = false
                 pendingCalibReqId = nil
                 lastError = ""
+                lastVisualPublishMs = 0.0
+                publishImuVisual(phone) // 校准瞬间相对旋转为 0，可视化回到基准姿态
             } else {
                 imuCalibrated = false
                 calibBusy = false
