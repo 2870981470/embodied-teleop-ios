@@ -22,10 +22,18 @@ final class TeleopViewModel: ObservableObject {
 
     // MARK: - 夹爪单按钮
     @Published var gripperBusy: Bool = false
+    /// 最近一次夹爪命令目标（本机发送或服务端 state.target_gripper）：
+    /// 用来决定下一个动作是张开还是闭合，不能用夹爪回读阈值判断
+    /// （夹住物体时回读到不了 0，否则按钮会一直停留在“闭合”而松不开）。
+    @Published private(set) var gripperKnownTarget: Double?
+    private var gripperPreviousKnownTarget: Double?
     private var gripperTarget: Double?
     private var gripperDeadline: Date?
     private var pendingGripperReqId: String?
     private var gripperCounter: Int = 0
+    private var gripperAckReceivedAt: Date?
+    private var gripperStableValue: Double?
+    private var gripperStableSince: Date?
 
     // MARK: - 摇杆输入
     @Published var leftOutput = LeftStickOutput()
@@ -124,6 +132,12 @@ final class TeleopViewModel: ObservableObject {
         gripperBusy = false
         gripperTarget = nil
         pendingGripperReqId = nil
+        gripperDeadline = nil
+        gripperAckReceivedAt = nil
+        gripperStableValue = nil
+        gripperStableSince = nil
+        gripperKnownTarget = nil
+        gripperPreviousKnownTarget = nil
         hasEeBase = false
         eePosBase = [0.0, 0.0, 0.0]
         eeQuatBase = nil
@@ -496,7 +510,15 @@ final class TeleopViewModel: ObservableObject {
     }
 
     var gripperNextAction: String {
-        gripperValue < 0.5 ? "open" : "close"
+        // 优先按最近一次目标值切换：目标=0（闭合/夹持）时下一步一定是张开，
+        // 即使夹爪被物体挡住、回读无法到 0 也不会卡在“闭合夹爪”。
+        let reference: Double
+        if let target = gripperKnownTarget {
+            reference = target
+        } else {
+            reference = gripperValue
+        }
+        return reference < 0.5 ? "open" : "close"
     }
 
     var gripperButtonTitle: String {
@@ -507,6 +529,7 @@ final class TeleopViewModel: ObservableObject {
     var gripperStatusText: String {
         if gripperValue >= 0.85 { return "已张开" }
         if gripperValue <= 0.15 { return "已闭合" }
+        if let target = gripperKnownTarget, target <= 0.5 { return "夹持中" }
         return "中间开度"
     }
 
@@ -517,10 +540,15 @@ final class TeleopViewModel: ObservableObject {
         gripperCounter += 1
         let reqId = "g-\(Int(Date().timeIntervalSince1970 * 1000.0))-\(gripperCounter)"
 
+        gripperPreviousKnownTarget = gripperKnownTarget
+        gripperKnownTarget = target
         pendingGripperReqId = reqId
         gripperTarget = target
         gripperBusy = true
         gripperDeadline = Date().addingTimeInterval(1.5)
+        gripperAckReceivedAt = nil
+        gripperStableValue = nil
+        gripperStableSince = nil
 
         client.send([
             "type": "gripper_cmd",
@@ -542,6 +570,11 @@ final class TeleopViewModel: ObservableObject {
             }
             if let g = doubleValue(msg["gripper"]) {
                 gripperValue = min(max(g, 0.0), 1.0)
+            }
+            // 非在途命令时，用服务端 target_gripper 同步“下一步动作”依据；
+            // 兼容不含该字段的旧服务端（此时退回回读值）。
+            if !gripperBusy, let tg = doubleValue(msg["target_gripper"]) {
+                gripperKnownTarget = min(max(tg, 0.0), 1.0)
             }
             // 优先读取机器人基座坐标系下的末端位置，不再显示世界系 ee_pos
             if let base = doubleArray(msg["ee_pos_base"]), base.count >= 3 {
@@ -609,13 +642,26 @@ final class TeleopViewModel: ObservableObject {
                 let ok = (msg["ok"] as? Bool) ?? true
                 if req == nil || req == pendingGripperReqId {
                     if !ok {
+                        gripperKnownTarget = gripperPreviousKnownTarget
                         gripperBusy = false
                         gripperTarget = nil
                         pendingGripperReqId = nil
+                        gripperDeadline = nil
+                        gripperAckReceivedAt = nil
+                        gripperStableValue = nil
+                        gripperStableSince = nil
                         lastError = (msg["error"] as? String) ?? "夹爪指令失败"
                     } else {
-                        // 已受理：继续按实际回读等待到位（最长 1.2s）
+                        // 已受理：以服务端实际映射的目标值为准，继续按回读等待到位或夹持停稳
+                        if let v = doubleValue(msg["value"]) {
+                            let clipped = min(max(v, 0.0), 1.0)
+                            gripperTarget = clipped
+                            gripperKnownTarget = clipped
+                        }
                         gripperDeadline = Date().addingTimeInterval(1.2)
+                        gripperAckReceivedAt = Date()
+                        gripperStableValue = gripperValue
+                        gripperStableSince = Date()
                     }
                 }
             }
@@ -633,17 +679,50 @@ final class TeleopViewModel: ObservableObject {
     private func syncGripperFromState() {
         guard gripperBusy else { return }
         if let target = gripperTarget, abs(gripperValue - target) <= 0.06 {
-            gripperBusy = false
-            gripperTarget = nil
-            pendingGripperReqId = nil
+            finishGripperCommand()
             return
         }
-        if let deadline = gripperDeadline, Date() > deadline {
-            gripperBusy = false
-            gripperTarget = nil
-            pendingGripperReqId = nil
-            lastError = "夹爪未在预期时间内到位，已按回读状态同步"
+        // 收到服务端受理回执后，若回读连续 0.5s 基本不变，视为夹到物体停住（正常夹持）
+        // 或张开受阻，按回读同步并结束“运动中…”，不再报错卡住。
+        if gripperAckReceivedAt != nil {
+            if let last = gripperStableValue {
+                if abs(gripperValue - last) <= 0.004 {
+                    if let since = gripperStableSince, Date().timeIntervalSince(since) >= 0.50 {
+                        let target = gripperTarget ?? 0.0
+                        let isClose = target <= 0.5
+                        finishGripperCommand()
+                        if !isClose {
+                            lastError = "夹爪未完全张开，已按回读同步"
+                        }
+                        return
+                    }
+                } else {
+                    gripperStableValue = gripperValue
+                    gripperStableSince = Date()
+                }
+            } else {
+                gripperStableValue = gripperValue
+                gripperStableSince = Date()
+            }
         }
+        if let deadline = gripperDeadline, Date() > deadline {
+            let target = gripperTarget ?? 0.0
+            let isClose = target <= 0.5
+            finishGripperCommand()
+            if !isClose {
+                lastError = "夹爪未在预期时间内张开，已按回读同步"
+            }
+        }
+    }
+
+    private func finishGripperCommand() {
+        gripperBusy = false
+        gripperTarget = nil
+        pendingGripperReqId = nil
+        gripperDeadline = nil
+        gripperAckReceivedAt = nil
+        gripperStableValue = nil
+        gripperStableSince = nil
     }
 
     // MARK: - JSON 类型辅助
