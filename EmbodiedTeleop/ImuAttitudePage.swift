@@ -36,19 +36,25 @@ struct ImuAttitudePage: View {
                 // MARK: 左侧 3D 姿态可视化
                 VStack(spacing: 3) {
                     HStack(spacing: 5) {
-                        Text("手机姿态 3D")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(ink)
+                        Button(vm.spatialEnabled ? "6D 跟随 ✓" : "开启 6D") {
+                            vm.setSpatial(!vm.spatialEnabled)
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(vm.spatialEnabled ? teal : blue)
+                        .padding(6)
+                        .background(blue.opacity(0.08))
+                        .cornerRadius(6)
+                        .disabled(vm.imuSyncActive || vm.calibBusy)
                         Spacer(minLength: 2)
-                        Text(vm.imuCalibrated ? "基座系 · 相对校准" : "原始姿态 · 未校准")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(vm.imuCalibrated ? teal : orange)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                        Text(vm.spatialEnabled ? vm.trackingStatus : "仅姿态")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(muted)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.75)
                     }
                     AttitudeCubeView(quat: visual.quat)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Text(vm.clutch ? "保持中 · 松开接管" : "按住离合")
+                    Text(vm.settling ? "稳住手机…" : (vm.clutch ? "保持中 · 松开接管" : "按住离合"))
                         .font(.system(size: 14, weight: .bold))
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundColor(.white)
@@ -128,7 +134,7 @@ struct ImuAttitudePage: View {
                         .opacity((vm.connected && vm.imuAvailable && !vm.calibBusy) ? 1.0 : 0.5)
 
                         Button(action: { vm.toggleImuSync() }) {
-                            Text(vm.imuSyncActive ? "关闭实时姿态控制" : "开启实时姿态控制")
+                            Text(vm.imuSyncActive ? "停止跟随" : (vm.spatialEnabled ? "开始六自由度跟随" : "开启实时姿态控制"))
                                 .font(.system(size: 12, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, compact ? 7 : 9)
@@ -171,20 +177,21 @@ struct ImuAttitudePage: View {
         .sheet(isPresented: $settings) {
             NavigationStack {
                 Form {
-                    Section("同步关闭后可调整 · 锁定基座旋转向量分量") {
+                    Section("平移 · 锁定后该轴不发送速度") {
+                        Picker("平移比例", selection: $vm.translationGain) {
+                            Text("平移 ×0.25").tag(0.25)
+                            Text("×0.5").tag(0.5)
+                            Text("×1").tag(1.0)
+                        }.pickerStyle(.segmented).disabled(!vm.spatialEnabled)
+                        axisLocks($vm.translationLocks)
+                    }.disabled(vm.imuSyncActive || !vm.spatialEnabled)
+                    Section("旋转 · 锁定基座旋转向量分量") {
                         Picker("灵敏度", selection: $vm.gain) {
                             Text("精细 ×0.35").tag(0.35)
                             Text("标准 ×1").tag(1.0)
                             Text("快速 ×1.3").tag(1.3)
                         }.pickerStyle(.segmented)
-                        ForEach(0..<3, id: \.self) { i in
-                            Toggle(["锁定 X", "锁定 Y", "锁定 Z"][i], isOn: Binding(
-                                get: { vm.locks & (1 << i) != 0 },
-                                set: { enabled in
-                                    let bit = 1 << i
-                                    vm.locks = enabled ? vm.locks | bit : vm.locks & ~bit
-                                }))
-                        }
+                        axisLocks($vm.locks)
                     }.disabled(vm.imuSyncActive)
                     Section("本地采样 · 最多 6000 帧") {
                         Button(vm.recording ? "停止记录" : "开始新记录") { vm.toggleRecording() }
@@ -198,8 +205,30 @@ struct ImuAttitudePage: View {
         }
     }
 
+    private func axisLocks(_ mask: Binding<Int>) -> some View {
+        HStack {
+            ForEach(0..<3, id: \.self) { i in
+                let bit = 1 << i
+                Button {
+                    mask.wrappedValue ^= bit
+                } label: {
+                    Label(["X", "Y", "Z"][i], systemImage: mask.wrappedValue & bit == 0 ? "lock.open" : "lock.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(mask.wrappedValue & bit == 0 ? muted : orange)
+            }
+        }
+    }
+
     private var statusHint: String {
         if !vm.lastError.isEmpty { return vm.lastError }
+        if vm.spatialEnabled {
+            if vm.clutch { return "平移和旋转已暂停 · 松开后稳住手机，等待重新接管" }
+            if !vm.imuSyncActive { return "后置相机朝前 · 定位正常后校准，先开始遥操作，再开启跟随" }
+            return String(format: "误差 %.1f mm · 末端 XYZ  %.0f  %.0f  %.0f mm",
+                          vm.trackingErrorMM, vm.eePosBase[0] * 1000, vm.eePosBase[1] * 1000, vm.eePosBase[2] * 1000)
+        }
         if vm.clutch { return "保持上一帧目标，可操作夹爪。松开时请稳住手机。" }
         if vm.imuSyncActive && !vm.teleopActive {
             return "实时姿态控制已开启，但遥操作尚未开始：请点顶栏「开始遥操作」后才会发送控制命令。"

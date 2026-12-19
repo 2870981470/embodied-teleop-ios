@@ -1,6 +1,6 @@
 import Foundation
 
-/// 摇杆映射与左右联合归一（与 PC 端 app/teleop/weights.py 保持一致）。
+/// 标准档平移映射与 PC 端 app/teleop/weights.py 保持一致。
 ///
 /// - 左盘：XY 平面连续映射，上 = +X，下 = -X，左 = -Y，右 = +Y，
 ///   任意方向都同时给出 X/Y 分量，支持任意象限组合；
@@ -37,8 +37,10 @@ enum TeleopMath {
 
     /// dx 向右为正，dyUp 向上为正（均为归一化半径坐标，模长 ≤ 1）。
     static func left(dx: Double, dyUp: Double, radius: Double = 1.0) -> LeftStickOutput {
+        guard dx.isFinite, dyUp.isFinite, radius.isFinite, radius > 0 else { return LeftStickOutput() }
         let R = max(radius, 1e-9)
         let r = hypot(dx, dyUp)
+        guard r.isFinite else { return LeftStickOutput() }
         let r0 = R * deadzone
         if r <= r0 {
             return LeftStickOutput()
@@ -80,9 +82,10 @@ enum TeleopMath {
         )
     }
 
-    // MARK: - 一维死区/曲线（右 Z 杆、姿态两轴、Roll 滑条共用）
+    // MARK: - 一维死区/曲线（右 Z 杆、Roll 滑条共用）
 
     static func shapeLinear(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
         let v = min(max(value, -1.0), 1.0)
         let a = abs(v)
         if a <= deadzone { return 0.0 }
@@ -93,13 +96,19 @@ enum TeleopMath {
     // MARK: - 姿态摇杆：水平 → yaw(绕基座 Z)，垂直 → pitch(绕基座 Y)，roll 独立输入
 
     static func attitude(dx: Double, dyUp: Double, radius: Double = 1.0) -> [Double] {
-        let R = max(radius, 1e-9)
-        let x = shapeLinear(dx / R)
-        let y = shapeLinear(dyUp / R)
-        let n = hypot(x, y)
-        let k = n > 1.0 ? 1.0 / n : 1.0
-        // [roll, pitch, yaw] —— 对应 PC 端 v_ang_norm 的 [ωx, ωy, ωz]
-        return [0.0, y * k, x * k]
+        // Reuse the radial dead zone and axis guard to preserve diagonal speed.
+        let pad = left(dx: dx, dyUp: dyUp, radius: radius)
+        return [0, pad.direction[0] * pad.magnitude, pad.direction[1] * pad.magnitude]
+    }
+
+    // Apply precision after combining all three axes so simultaneous inputs
+    // cannot exceed the mode limit or alter the requested direction.
+    static func manualOutput(_ vector: [Double], precision: Bool) -> [Double] {
+        guard vector.count == 3, vector.allSatisfy({ $0.isFinite }) else { return [0, 0, 0] }
+        guard precision else { return vector }
+        let n = min(1, sqrt(vector.reduce(0.0) { $0 + $1 * $1 }))
+        let gain = 0.35 * (0.45 + 0.55 * n)
+        return vector.map { $0 * gain }
     }
 
     /// 合并姿态盘（yaw/pitch）与 Roll 回中滑条，输出 [roll, pitch, yaw]。

@@ -218,11 +218,17 @@ struct ContentView: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.65)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("左盘 XY 平面组合\n单轴区 ±5° · 右杆固定 Z\nIMU 姿态见顶部窗口")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(muted.opacity(0.9))
-                    .lineLimit(3)
-                    .minimumScaleFactor(0.7)
+                Button(action: vm.togglePrecision) {
+                    Text(vm.precision ? "精细 · 35%" : "标准 · 100%")
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(vm.precision ? teal : blue)
+                        .foregroundColor(.white)
+                        .cornerRadius(9)
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.manualTouching || layout.editing)
+                .accessibilityHint("松开所有摇杆后切换手动速度")
             }
             .frame(width: hintW, alignment: .leading)
             .position(x: hintLeft + hintW / 2.0, y: size.height / 2.0)
@@ -331,6 +337,8 @@ struct ContentView: View {
         let sc = layout.scale(for: item)
         ZStack {
             content()
+                .id(vm.teleopActive)
+                .id(layout.editing)
                 .allowsHitTesting(!layout.editing)
             if layout.editing {
                 RoundedRectangle(cornerRadius: 16)
@@ -452,22 +460,19 @@ struct ContentView: View {
     private var leftHint: String {
         if vm.leftOutput.magnitude <= 0.0 {
             if vm.leftTouching {
-                return "中位死区：v = 0"
+                return "XY 中位死区"
             }
             return "XY 平面组合\n松手 / 死区 12%"
         }
         let deg = Int(vm.leftOutput.angleDeg.rounded())
         let pct = Int((vm.leftOutput.magnitude * 100.0).rounded())
-        return "XY 平面 · 角度 \(deg)°\nu_L = \(pct)%"
+        return "XY 平面 · 角度 \(deg)°\n推杆 \(pct)%"
     }
 
     private var vLinText: String {
-        let v = vm.vLinNorm
-        return String(format: "v=(%.2f,%.2f,%.2f)\nW=%.2f k=%.2f",
-                      v.count > 0 ? v[0] : 0.0,
-                      v.count > 1 ? v[1] : 0.0,
-                      v.count > 2 ? v[2] : 0.0,
-                      vm.combined.rawW, vm.combined.scaleK)
+        let linear = QuatMath.norm(vm.vLinNorm) * 100
+        let angular = QuatMath.norm(vm.attitudeNorm) * 100
+        return String(format: "平移 %.1f%%\n旋转 %.1f%%", linear, angular)
     }
 
     private var gripperHint: String {
@@ -487,7 +492,22 @@ struct ContentView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Text("死区 12% · 30Hz 上行 · 左盘 XY + 右杆 Z · 单轴区 ±5° · IMU 姿态控制在独立窗口")
+            Menu {
+                Picker("触觉反馈", selection: $vm.hapticLevel) {
+                    ForEach(HapticLevel.allCases, id: \.self) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+            } label: {
+                Text("震感 · " + vm.hapticLevel.rawValue + " ▾")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 26)
+                    .background(blue.opacity(0.08))
+                    .cornerRadius(6)
+            }
+            .disabled(vm.manualTouching || vm.imuSyncActive)
+            Text("死区 12% · 单轴区 ±5° · 松开摇杆后可切换标准 / 精细档")
                 .font(.system(size: 9.5))
                 .foregroundColor(muted)
                 .lineLimit(1)

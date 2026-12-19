@@ -37,6 +37,27 @@ final class TeleopViewModel: ObservableObject {
 
     // MARK: - 摇杆输入
     @Published var leftOutput = LeftStickOutput()
+    private let haptics = TeleopHaptics()
+    private var warningActive = false
+    @Published var hapticLevel = HapticLevel(rawValue: UserDefaults.standard.string(forKey: "hapticLevel") ?? "") ?? .normal {
+        didSet {
+            UserDefaults.standard.set(hapticLevel.rawValue, forKey: "hapticLevel")
+            haptics.level = hapticLevel
+            haptics.play(.mode, tracking: imuSyncActive)
+        }
+    }
+
+    @Published private(set) var precision = false
+    @Published private var attitudeTouching = false
+    @Published private var rollTouching = false
+    var manualTouching: Bool { leftTouching || rightTouching || attitudeTouching || rollTouching }
+
+    func togglePrecision() {
+        guard !manualTouching else { return }
+        precision.toggle()
+        haptics.play(.mode)
+    }
+
     @Published var leftTouching: Bool = false
     @Published var rightRaw: Double = 0.0
     @Published var rightTouching: Bool = false
@@ -56,6 +77,56 @@ final class TeleopViewModel: ObservableObject {
     @Published var imuCalibrated: Bool = false
     @Published var calibBusy: Bool = false
     @Published var imuSyncActive: Bool = false
+
+    @Published private(set) var spatialEnabled = false
+    @Published private(set) var trackingStatus = ""
+    @Published var translationGain = 0.5
+    @Published var translationLocks = 0
+    private var beginPending = false
+    var trackingErrorMM: Double { (spatial?.errorMeters ?? 0) * 1000 }
+    private let tracker = SpatialTracker()
+    private var spatial: SpatialControl?
+    private var linearLimit = 0.0
+    private var feedbackAt = -1.0
+    private var feedbackStamp: Double?
+    private var releaseAt: Double?
+    @Published private(set) var settling = false
+    private var actualPosition: SIMD3<Double>? {
+        guard hasEeBase, feedbackStamp != nil, now - feedbackAt < 0.20 else { return nil }
+        return SIMD3(eePosBase[0], eePosBase[1], eePosBase[2])
+    }
+
+    func setSpatial(_ enabled: Bool) {
+        guard enabled != spatialEnabled else { return }
+        clearImuCalibration()
+        clearInputs()
+        spatialEnabled = enabled
+        lastError = ""
+        if enabled {
+            tracker.start()
+        } else {
+            tracker.stop()
+            trackingStatus = ""
+        }
+    }
+
+    private func stopSpatial(_ reason: String) {
+        clearImuCalibration()
+        clearInputs()
+        lastError = reason
+        if teleopActive { sendZeroOnce(deadman: true) }
+        haptics.play(.warning)
+    }
+
+    private func anchorSpatial() -> Bool {
+        guard let pose = tracker.current, let actual = actualPosition,
+              let control = SpatialControl(pose, robot: actual, speedLimit: linearLimit) else {
+            stopSpatial("请保持手机朝前，检查定位与末端回读后重新校准")
+            return false
+        }
+        spatial = control
+        return true
+    }
 
     @Published private(set) var clutch = false
     @Published var gain = UserDefaults.standard.double(forKey: "imuGain").clampedGain {
@@ -115,19 +186,51 @@ final class TeleopViewModel: ObservableObject {
     }
 
     func setClutch(_ held: Bool) {
-        guard imuSyncActive, held != clutch else { return }
-        clutch = held
-        trajectory = AttitudeTrajectory(trajectory.output)
-        if !held {
-            guard let sample = fresh else { invalidateMotion(); return }
-            qPhone0 = sample.filtered
-            qEef0 = trajectory.output
-            lastTick = 0
+        guard imuSyncActive else { return }
+        if held {
+            releaseAt = nil
+            settling = false
+            clutch = true
+            trajectory = AttitudeTrajectory(trajectory.output)
+            spatial?.hold()
+            if spatialEnabled && teleopActive { sendZeroOnce(deadman: true) }
+        } else if clutch {
+            if spatialEnabled {
+                // Wait for braking and a new robot sample before choosing the new origin.
+                releaseAt = now
+                settling = true
+            } else {
+                guard let sample = fresh else { invalidateMotion(); return }
+                qPhone0 = sample.filtered
+                qEef0 = trajectory.output
+                lastTick = 0
+                clutch = false
+            }
         }
     }
 
+    private func resumeSpatialIfReady(_ sample: ImuSample, tick: Double) {
+        guard let release = releaseAt else { return }
+        guard tick - release < 2 else {
+            stopSpatial("重新接管超时，请稳住手机并重新校准")
+            return
+        }
+        guard tick - release >= 0.15, feedbackAt > release, sample.locked,
+              let current = eeQuatBase, (0.9...1.1).contains(QuatMath.norm(current)),
+              anchorSpatial() else { return }
+        qPhone0 = sample.filtered
+        qEef0 = QuatMath.normalize(current)
+        trajectory = AttitudeTrajectory(current)
+        releaseAt = nil
+        settling = false
+        clutch = false
+        lastTick = 0
+    }
+
     private func invalidateMotion() {
+        if imuSyncActive && teleopActive { sendZeroOnce(deadman: true) }
         clearImuCalibration()
+        haptics.play(.warning)
         lastError = "IMU 数据中断，请重新校准"
     }
 
@@ -148,6 +251,14 @@ final class TeleopViewModel: ObservableObject {
     private var timer: Timer?
 
     init() {
+        haptics.level = hapticLevel
+        tracker.onStatus = { [weak self] status, ready in
+            guard let self = self, self.spatialEnabled else { return }
+            if self.trackingStatus != status { self.trackingStatus = status }
+            if !ready && (self.imuCalibrated || self.calibBusy) {
+                self.stopSpatial(status + "，需重新校准")
+            }
+        }
         client.onOpen = { [weak self] in
             guard let self = self else { return }
             self.connected = true
@@ -201,6 +312,7 @@ final class TeleopViewModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         connected = false
         connectionText = reason
+        beginPending = false
         teleopActive = false
         teleopText = "未开始"
         gripperBusy = false
@@ -217,6 +329,9 @@ final class TeleopViewModel: ObservableObject {
         eeQuatBase = nil
         if recording { toggleRecording() }
         stationary.removeAll()
+        feedbackAt = -1
+        feedbackStamp = nil
+        setSpatial(false)
         imu.stop()
         imuAvailable = false
         latestImu = nil
@@ -229,6 +344,7 @@ final class TeleopViewModel: ObservableObject {
     // MARK: - 遥操作会话
 
     func toggleTeleop() {
+        guard !beginPending else { return }
         guard connected else {
             teleopText = "请先连接"
             return
@@ -244,6 +360,14 @@ final class TeleopViewModel: ObservableObject {
         sessionId = UUID().uuidString
         seq = 0
         lastSentSeq = 0
+        warningActive = false
+        beginPending = true
+        let request = sessionId
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, self.beginPending, self.sessionId == request else { return }
+            self.disconnect()
+            self.lastError = "遥操作开始超时，请重新连接"
+        }
         teleopText = "请求开始…"
         lastError = ""
         client.send([
@@ -270,6 +394,7 @@ final class TeleopViewModel: ObservableObject {
     private func stopLocalTeleop(message: String) {
         stopTimer()
         UIApplication.shared.isIdleTimerDisabled = false
+        beginPending = false
         teleopActive = false
         teleopText = message
         clearImuCalibration()
@@ -292,7 +417,7 @@ final class TeleopViewModel: ObservableObject {
 
     // MARK: - 上行指令（30Hz）
 
-    private func sendTick() {
+    private func sendTick(urgent: Bool = false) {
         guard teleopActive, connected else { return }
         seq += 1
         lastSentSeq = seq
@@ -310,14 +435,46 @@ final class TeleopViewModel: ObservableObject {
             guard let sample = fresh, let phone = qPhone0, let base = qEef0,
                   lastTick == 0 || tick - lastTick < 0.12 else {
                 invalidateMotion()
-                sendZeroOnce(deadman: true)
+                return
+            }
+            if spatialEnabled && clutch {
+                guard tracker.current != nil, actualPosition != nil else {
+                    stopSpatial("离合期间定位或回读丢失，请重新校准")
+                    return
+                }
+                lastTick = tick
+                resumeSpatialIfReady(sample, tick: tick)
+                payload["v_lin_norm"] = [0.0, 0.0, 0.0]
+                payload["v_ang_norm"] = [0.0, 0.0, 0.0]
+                payload["ori_mode"] = "manual"
+                client.send(payload)
                 return
             }
             if !clutch && abs(QuatMath.dot(phone, sample.filtered)) < 0.10 {
                 clearImuCalibration()
+                haptics.play(.warning)
                 lastError = "手机旋转接近半圈，请重新校准"
                 sendZeroOnce(deadman: true)
                 return
+            }
+            if spatialEnabled {
+                guard let pose = tracker.current, let actual = actualPosition, let stamp = feedbackStamp else {
+                    stopSpatial("定位或机械臂回读超时，请重新校准")
+                    return
+                }
+                var command = [0.0, 0.0, 0.0]
+                if !clutch && tick >= tapUntil && lastTick > 0 {
+                    guard let v = spatial?.command(pose, actual: actual, gain: translationGain,
+                                                   elapsed: tick - lastTick, locks: translationLocks) else {
+                        stopSpatial("移动幅度或跟随误差过大，请重新校准")
+                        return
+                    }
+                    command = v
+                } else {
+                    spatial?.hold()
+                }
+                payload["feedback_mono"] = stamp
+                payload["v_lin_norm"] = command
             }
             if !clutch && tick >= tapUntil && lastTick > 0 {
                 trajectory.advance(phone: sample.filtered, reference: phone, base: base,
@@ -332,7 +489,7 @@ final class TeleopViewModel: ObservableObject {
             payload["v_ang_norm"] = attitudeNorm
             payload["ori_mode"] = "manual"
         }
-        client.send(payload)
+        client.send(payload, urgent: urgent)
     }
 
     private func sendZeroOnce(deadman: Bool) {
@@ -349,7 +506,7 @@ final class TeleopViewModel: ObservableObject {
             "v_lin_norm": [0.0, 0.0, 0.0],
             "v_ang_norm": [0.0, 0.0, 0.0],
             "ori_mode": "manual"
-        ])
+        ], urgent: true)
     }
 
     // MARK: - IMU 采样与姿态同步
@@ -428,6 +585,10 @@ final class TeleopViewModel: ObservableObject {
             lastError = "IMU 尚未就绪，请稍后重试"
             return
         }
+        if spatialEnabled && (tracker.current == nil || actualPosition == nil) {
+            lastError = "等待定位与位置回读，请确认 PC 服务已更新"
+            return
+        }
         guard !imuSyncActive, !calibBusy, fresh != nil, stationary.count >= 6 else {
             lastError = "请先关闭同步并稳住手机约半秒，再校准"
             return
@@ -471,7 +632,22 @@ final class TeleopViewModel: ObservableObject {
             lastError = "请先完成姿态校准，再开启姿态同步"
             return
         }
-        guard let base = qEef0, fresh != nil else { invalidateMotion(); return }
+        guard var base = qEef0, let sample = fresh else { invalidateMotion(); return }
+        if spatialEnabled {
+            guard teleopActive && fsm == "RUNNING" else {
+                lastError = "请先开始遥操作，再开启六自由度跟随"
+                return
+            }
+            guard sample.locked, let current = eeQuatBase,
+                  (0.9...1.1).contains(QuatMath.norm(current)) else {
+                lastError = "请稳住手机并检查末端姿态回读"
+                return
+            }
+            guard anchorSpatial() else { return }
+            base = QuatMath.normalize(current)
+            qEef0 = base
+            qPhone0 = sample.filtered
+        }
         trajectory = AttitudeTrajectory(base)
         lastTick = 0
         imuSyncActive = true
@@ -482,11 +658,14 @@ final class TeleopViewModel: ObservableObject {
     }
 
     private func disableImuSync() {
+        if teleopActive { sendZeroOnce(deadman: true) }
         clearImuCalibration()
     }
 
     /// 切换回主控页时调用：自动关闭 IMU 姿态同步，恢复手动姿态控制。
     func stopImuSyncForPageSwitch() {
+        if imuSyncActive && teleopActive { sendZeroOnce(deadman: true) }
+        setSpatial(false)
         if imuSyncActive || calibBusy || imuCalibrated { clearImuCalibration() }
     }
 
@@ -496,6 +675,9 @@ final class TeleopViewModel: ObservableObject {
     }
 
     private func clearImuCalibration() {
+        spatial = nil
+        releaseAt = nil
+        settling = false
         clutch = false
         calibrationPhone = nil
         imuSyncActive = false
@@ -538,7 +720,12 @@ final class TeleopViewModel: ObservableObject {
     // MARK: - 前后台切换
 
     func handleScenePhase(_ phase: ScenePhase) {
+        if phase == .background { setSpatial(false) }
         guard phase != .active else { return }
+        if beginPending {
+            disconnect()
+            return
+        }
         // 退到后台 / 锁屏：立即发零速 + 结束遥操作，避免残留指令
         if teleopActive {
             endTeleop(reason: "app_background")
@@ -549,15 +736,19 @@ final class TeleopViewModel: ObservableObject {
     // MARK: - 摇杆回调
 
     func leftChanged(dx: Double, dyUp: Double) {
+        haptics.update(.xy, dx, dyUp)
         leftTouching = true
         leftOutput = TeleopMath.left(dx: dx, dyUp: dyUp)
         recomputeLinear()
     }
 
     func leftEnded() {
+        guard leftTouching else { return }
         leftTouching = false
         leftOutput = LeftStickOutput()
         recomputeLinear()
+        if !imuSyncActive { sendTick(urgent: true) }
+        haptics.end(.xy)
     }
 
     func rightBegan() {
@@ -565,38 +756,54 @@ final class TeleopViewModel: ObservableObject {
     }
 
     func rightChanged(_ raw: Double) {
+        haptics.update(.z, raw)
         rightTouching = true
         rightRaw = min(max(raw, -1.0), 1.0)
         recomputeLinear()
     }
 
     func rightEnded() {
+        guard rightTouching else { return }
         rightTouching = false
         rightRaw = 0.0
         recomputeLinear()
+        if !imuSyncActive { sendTick(urgent: true) }
+        haptics.end(.z)
     }
 
     func attitudeChanged(dx: Double, dyUp: Double) {
         guard !imuSyncActive else { return }
+        haptics.update(.attitude, dx, dyUp)
+        attitudeTouching = true
         let v = TeleopMath.attitude(dx: dx, dyUp: dyUp)
         pitchYawNorm = [v.count > 1 ? v[1] : 0.0, v.count > 2 ? v[2] : 0.0]
         recomputeAttitude()
     }
 
     func attitudeEnded() {
+        guard attitudeTouching else { return }
+        attitudeTouching = false
         pitchYawNorm = [0.0, 0.0]
         recomputeAttitude()
+        if !imuSyncActive { sendTick(urgent: true) }
+        haptics.end(.attitude)
     }
 
     func rollChanged(_ raw: Double) {
         guard !imuSyncActive else { return }
+        haptics.update(.roll, raw)
+        rollTouching = true
         rollRaw = min(max(raw, -1.0), 1.0)
         recomputeAttitude()
     }
 
     func rollEnded() {
+        guard rollTouching else { return }
+        rollTouching = false
         rollRaw = 0.0
         recomputeAttitude()
+        if !imuSyncActive { sendTick(urgent: true) }
+        haptics.end(.roll)
     }
 
     private func recomputeAttitude() {
@@ -604,24 +811,30 @@ final class TeleopViewModel: ObservableObject {
             attitudeNorm = [0.0, 0.0, 0.0]
             return
         }
-        attitudeNorm = TeleopMath.attitudeWithRoll(
+        let combinedAngles = TeleopMath.attitudeWithRoll(
             pitchYaw: [0.0, pitchYawNorm[0], pitchYawNorm[1]],
             rollRaw: rollRaw
         )
+        attitudeNorm = TeleopMath.manualOutput(combinedAngles, precision: precision)
     }
 
     private func recomputeLinear() {
         let shapedRight = TeleopMath.shapeLinear(rightRaw)
         combined = TeleopMath.combine(left: leftOutput, rightSigned: shapedRight)
-        vLinNorm = combined.vLinNorm
+        vLinNorm = TeleopMath.manualOutput(combined.vLinNorm, precision: precision)
     }
 
     /// 布局编辑时调用，清空当前摇杆输入。
     func clearAllInputs() {
+        let shouldStop = manualTouching && teleopActive && !imuSyncActive
         clearInputs()
+        if shouldStop { sendZeroOnce(deadman: true) }
     }
 
     private func clearInputs() {
+        haptics.reset()
+        rollTouching = false
+        attitudeTouching = false
         leftTouching = false
         rightTouching = false
         leftOutput = LeftStickOutput()
@@ -668,7 +881,7 @@ final class TeleopViewModel: ObservableObject {
             tapUntil = now + 0.10
             trajectory = AttitudeTrajectory(trajectory.output)
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        haptics.play(.contact, tracking: imuSyncActive)
         let action = gripperNextAction
         let target = action == "open" ? 1.0 : 0.0
         gripperCounter += 1
@@ -711,12 +924,40 @@ final class TeleopViewModel: ObservableObject {
                 gripperKnownTarget = min(max(tg, 0.0), 1.0)
             }
             // 优先读取机器人基座坐标系下的末端位置，不再显示世界系 ee_pos
-            if let base = doubleArray(msg["ee_pos_base"]), base.count >= 3 {
+            if let base = doubleArray(msg["ee_pos_base"]), base.count >= 3,
+               base.prefix(3).allSatisfy({ $0.isFinite }) {
+                if let stamp = doubleValue(msg["feedback_mono"]), stamp.isFinite,
+                   msg["connected"] as? Bool == true {
+                    if stamp > (feedbackStamp ?? -1) {
+                        feedbackStamp = stamp
+                        feedbackAt = now
+                    } else if stamp < (feedbackStamp ?? -1) {
+                        return
+                    }
+                } else {
+                    feedbackAt = -1
+                }
                 eePosBase = Array(base.prefix(3))
                 hasEeBase = true
+            } else {
+                feedbackAt = -1
+                hasEeBase = false
             }
             if let q = doubleArray(msg["ee_quat_base"]), q.count == 4 {
                 eeQuatBase = q
+            } else {
+                eeQuatBase = nil
+            }
+            if spatialEnabled && imuSyncActive {
+                guard let current = eeQuatBase, (0.9...1.1).contains(QuatMath.norm(current)),
+                      actualPosition != nil, fsm == "RUNNING" else {
+                    stopSpatial("机械臂状态异常，请检查回读并重新校准")
+                    return
+                }
+                if !clutch && QuatMath.norm(rotationError(trajectory.output, current)) > 0.52 {
+                    stopSpatial("末端姿态跟随误差过大，请重新校准")
+                    return
+                }
             }
             syncGripperFromState()
 
@@ -724,7 +965,10 @@ final class TeleopViewModel: ObservableObject {
             let action = msg["action"] as? String ?? ""
             let ok = (msg["ok"] as? Bool) ?? false
             if action == "begin" {
+                guard beginPending, !ok || msg["session_id"] as? String == sessionId else { return }
+                beginPending = false
                 if ok {
+                    clearInputs()
                     teleopActive = true
                     teleopText = "遥操作中"
                     UIApplication.shared.isIdleTimerDisabled = true
@@ -740,6 +984,11 @@ final class TeleopViewModel: ObservableObject {
         case "teleop_status":
             let active = (msg["active"] as? Bool) ?? false
             let sid = msg["session_id"] as? String ?? ""
+            if teleopActive && sid == sessionId {
+                let warning = !(msg["motion_warning"] as? String ?? "").isEmpty
+                if warning && !warningActive { haptics.play(.warning) }
+                warningActive = warning
+            }
             if !active && teleopActive && (sid.isEmpty || sid == sessionId) {
                 let reason = msg["reason"] as? String ?? "server_stopped"
                 stopLocalTeleop(message: "遥操作已停止（\(reason)）")
@@ -754,9 +1003,18 @@ final class TeleopViewModel: ObservableObject {
                (0.9...1.1).contains(QuatMath.norm(q)),
                let phone = calibrationPhone, let sample = fresh, sample.locked,
                QuatMath.norm(rotationError(sample.quat, phone)) < 0.01 {
+                if spatialEnabled {
+                    guard msg["vel_frame"] as? String == "base",
+                          let limit = doubleValue(msg["v_max"]), (0.005...0.5).contains(limit) else {
+                        stopSpatial("请更新 PC 服务并将 vel_frame 设置为 base")
+                        return
+                    }
+                    linearLimit = limit
+                }
                 qEef0 = QuatMath.normalize(q)
                 qPhone0 = QuatMath.normalize(phone)
                 imuCalibrated = true
+                haptics.play(.success)
                 calibBusy = false
                 pendingCalibReqId = nil
                 lastError = ""
@@ -773,7 +1031,7 @@ final class TeleopViewModel: ObservableObject {
             if let action = msg["action"] as? String, action == "gripper" {
                 let req = msg["req_id"] as? String
                 let ok = (msg["ok"] as? Bool) ?? true
-                if req == nil || req == pendingGripperReqId {
+                if gripperBusy && req == pendingGripperReqId {
                     if !ok {
                         gripperKnownTarget = gripperPreviousKnownTarget
                         gripperBusy = false
@@ -800,6 +1058,10 @@ final class TeleopViewModel: ObservableObject {
             }
 
         case "error":
+            if spatialEnabled && imuSyncActive && msg["code"] as? String == "teleop_rejected" {
+                stopSpatial("PC 拒绝控制命令，请检查延迟和回读后重新校准")
+                return
+            }
             lastError = (msg["message"] as? String)
                 ?? (msg["code"] as? String)
                 ?? "服务端错误"
@@ -812,7 +1074,7 @@ final class TeleopViewModel: ObservableObject {
     private func syncGripperFromState() {
         guard gripperBusy else { return }
         if let target = gripperTarget, abs(gripperValue - target) <= 0.06 {
-            UISelectionFeedbackGenerator().selectionChanged()
+            haptics.play(.success, tracking: imuSyncActive)
             finishGripperCommand()
             return
         }

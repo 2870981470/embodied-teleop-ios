@@ -15,6 +15,14 @@ struct JoystickPad: View {
 
     @State private var knobOffset: CGSize = .zero
     @State private var dragging: Bool = false
+    @GestureState private var touching = false
+
+    private func release() {
+        guard dragging else { return }
+        dragging = false
+        knobOffset = .zero
+        onEnded()
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -43,11 +51,12 @@ struct JoystickPad: View {
                     .shadow(color: accent.opacity(0.25), radius: 3, x: 0, y: 1)
             }
             .frame(width: diameter, height: diameter)
-            .contentShape(Rectangle())
+            .contentShape(Circle())
             .opacity(isEnabled ? 1.0 : 0.45)
             .allowsHitTesting(isEnabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
                     .onChanged { value in
                         guard isEnabled else { return }
                         if !dragging {
@@ -67,20 +76,12 @@ struct JoystickPad: View {
                         // SwiftUI 坐标 y 向下，这里转换为“向上为正”
                         onChanged(Double(ux * clamp / R), Double(-uy * clamp / R))
                     }
-                    .onEnded { _ in
-                        dragging = false
-                        knobOffset = .zero
-                        if isEnabled {
-                            onEnded()
-                        }
-                    }
+                    .onEnded { _ in release() }
             )
-            .onChange(of: isEnabled) { enabled in
-                if !enabled {
-                    dragging = false
-                    knobOffset = .zero
-                }
-            }
+            .onChange(of: touching) { if !$0 { release() } }
+            .onChange(of: isEnabled) { if !$0 { release() } }
+            .onDisappear { release() }
+
         }
     }
 }
@@ -176,6 +177,14 @@ struct VerticalStickPad: View {
 
     @State private var knobY: CGFloat = 0
     @State private var dragging: Bool = false
+    @GestureState private var touching = false
+
+    private func release() {
+        guard dragging else { return }
+        dragging = false
+        knobY = 0
+        onEnded()
+    }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -206,6 +215,7 @@ struct VerticalStickPad: View {
             .allowsHitTesting(isEnabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
                     .onChanged { value in
                         guard isEnabled else { return }
                         if !dragging {
@@ -219,12 +229,11 @@ struct VerticalStickPad: View {
                         knobY = clampY
                         onChanged(Double(-clampY / R))
                     }
-                    .onEnded { _ in
-                        dragging = false
-                        knobY = 0
-                        onEnded()
-                    }
+                    .onEnded { _ in release() }
             )
+            .onChange(of: touching) { if !$0 { release() } }
+            .onChange(of: isEnabled) { if !$0 { release() } }
+            .onDisappear { release() }
         }
     }
 }
@@ -239,6 +248,14 @@ struct CenteredSlider: View {
 
     @State private var knobX: CGFloat = 0
     @State private var dragging: Bool = false
+    @GestureState private var touching = false
+
+    private func release() {
+        guard dragging else { return }
+        dragging = false
+        knobX = 0
+        onEnded()
+    }
 
     var body: some View {
         VStack(spacing: 3) {
@@ -261,6 +278,7 @@ struct CenteredSlider: View {
             .allowsHitTesting(isEnabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
                     .onChanged { value in
                         guard isEnabled else { return }
                         dragging = true
@@ -270,14 +288,11 @@ struct CenteredSlider: View {
                         knobX = clampX
                         onChanged(Double(clampX / R))
                     }
-                    .onEnded { _ in
-                        dragging = false
-                        knobX = 0
-                        if isEnabled {
-                            onEnded()
-                        }
-                    }
+                    .onEnded { _ in release() }
             )
+            .onChange(of: touching) { if !$0 { release() } }
+            .onChange(of: isEnabled) { if !$0 { release() } }
+            .onDisappear { release() }
             HStack {
                 Text("Roll −")
                 Spacer(minLength: 0)
@@ -287,11 +302,6 @@ struct CenteredSlider: View {
             .foregroundColor(Color(red: 0.48, green: 0.30, blue: 0.10))
             .frame(width: width)
         }
-        .onChange(of: isEnabled) { enabled in
-            if !enabled {
-                dragging = false
-                knobX = 0
-            }
-        }
+
     }
 }

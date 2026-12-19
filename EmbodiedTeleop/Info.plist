@@ -22,6 +22,8 @@
     <string>5</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>六自由度跟随使用后置相机在手机本地估计空间位移，不上传相机画面。</string>
     <key>NSMotionUsageDescription</key>
     <string>用于读取手机 IMU 姿态，进行姿态校准与末端姿态同步遥操作</string>
     <key>NSLocalNetworkUsageDescription</key>
