@@ -100,6 +100,7 @@ struct ContentView: View {
                     accent: orange,
                     diameter: attDia,
                     showHex: false,
+                    showAttitudeLabels: true,
                     onBegan: nil,
                     onChanged: { dx, dy in
                         vm.attitudeChanged(dx: dx, dyUp: dy)
@@ -386,6 +387,7 @@ struct ContentView: View {
                     accent: orange,
                     diameter: attDia,
                     showHex: false,
+                    showAttitudeLabels: true,
                     onBegan: nil,
                     onChanged: { dx, dy in
                         vm.attitudeChanged(dx: dx, dyUp: dy)

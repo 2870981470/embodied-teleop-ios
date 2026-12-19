@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// 圆形 2D 摇杆（左盘带六扇区分隔线 / 姿态摇杆无分隔线）。
+/// 圆形 2D 摇杆（左盘带六扇区分隔线 / 姿态摇杆带 Yaw、Pitch 四向标识）。
 /// 回调参数为归一化坐标：dx 向右为正、dyUp 向上为正，模长已钳制在单位圆内。
 struct JoystickPad: View {
     let title: String
     let accent: Color
     let diameter: CGFloat
     var showHex: Bool = false
+    var showAttitudeLabels: Bool = false
     var onBegan: (() -> Void)? = nil
     let onChanged: (Double, Double) -> Void
     let onEnded: () -> Void
@@ -30,6 +31,9 @@ struct JoystickPad: View {
                     )
                 if showHex {
                     HexSectorOverlay()
+                }
+                if showAttitudeLabels {
+                    AttitudeLabelOverlay()
                 }
                 Circle()
                     .fill(accent.opacity(0.90))
@@ -112,6 +116,37 @@ struct HexSectorOverlay: View {
                     )
                     .frame(width: R * 0.32, height: R * 0.32)
                     .position(c)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 姿态摇杆四向标识：右 / 上为正方向，对应 attitude() 的 yaw / pitch 符号。
+struct AttitudeLabelOverlay: View {
+    var body: some View {
+        GeometryReader { geo in
+            let c = CGPoint(x: geo.size.width / 2.0, y: geo.size.height / 2.0)
+            let R = min(geo.size.width, geo.size.height) / 2.0 - 8.0
+            let labelSize = max(CGFloat(9.0), min(CGFloat(12.5), geo.size.width * 0.074))
+            let labelColor = Color(red: 0.48, green: 0.30, blue: 0.10)
+            let items: [(String, CGPoint)] = [
+                ("Pitch +", CGPoint(x: c.x, y: c.y - R * 0.77)),
+                ("Pitch −", CGPoint(x: c.x, y: c.y + R * 0.77)),
+                ("Yaw −", CGPoint(x: c.x - R * 0.73, y: c.y)),
+                ("Yaw +", CGPoint(x: c.x + R * 0.73, y: c.y))
+            ]
+            ZStack {
+                ForEach(0..<items.count, id: \.self) { i in
+                    Text(items[i].0)
+                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                        .foregroundColor(labelColor)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.90))
+                        .clipShape(Capsule())
+                        .position(items[i].1)
+                }
             }
         }
         .allowsHitTesting(false)

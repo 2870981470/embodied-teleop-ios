@@ -1,7 +1,7 @@
 import Foundation
 
-/// 六个平移轴的顺序：从屏幕 12 点方向按顺时针排列。
-/// +X（上）→ −Z（右上）→ −Y（右下）→ −X（下）→ +Z（左下）→ +Y（左上）
+/// 六个平移轴的顺序：从屏幕 12 点方向按顺时针排列（第一人称视角，Y/Z 符号已对调）。
+/// +X（上）→ +Z（右上）→ +Y（右下）→ −X（下）→ −Z（左下）→ −Y（左上）
 struct AxisSpec {
     let label: String
     let dim: Int
@@ -11,11 +11,11 @@ struct AxisSpec {
 enum TeleopAxes {
     static let clockwise: [AxisSpec] = [
         AxisSpec(label: "+X", dim: 0, sign: 1.0),
-        AxisSpec(label: "−Z", dim: 2, sign: -1.0),
-        AxisSpec(label: "−Y", dim: 1, sign: -1.0),
-        AxisSpec(label: "−X", dim: 0, sign: -1.0),
         AxisSpec(label: "+Z", dim: 2, sign: 1.0),
-        AxisSpec(label: "+Y", dim: 1, sign: 1.0)
+        AxisSpec(label: "+Y", dim: 1, sign: 1.0),
+        AxisSpec(label: "−X", dim: 0, sign: -1.0),
+        AxisSpec(label: "−Z", dim: 2, sign: -1.0),
+        AxisSpec(label: "−Y", dim: 1, sign: -1.0)
     ]
 
     static let axisNames: [String] = ["X", "Y", "Z"]
