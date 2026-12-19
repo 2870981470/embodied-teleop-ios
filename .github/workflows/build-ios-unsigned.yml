@@ -1,0 +1,77 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 若仓库提示该 runner 不可用，可改为 macos-14
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project EmbodiedTeleop.xcodeproj \
+            -scheme EmbodiedTeleop \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            | tee xcodebuild.log
+          APP_PATH="build/Build/Products/Release-iphoneos/EmbodiedTeleop.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "未找到构建产物：$APP_PATH"
+            find build -maxdepth 5 -name "*.app" -print || true
+            exit 1
+          fi
+          ls -lh "$APP_PATH"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          rm -rf Payload EmbodiedTeleop-unsigned.ipa
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/EmbodiedTeleop.app" Payload/
+          /usr/bin/zip -qry EmbodiedTeleop-unsigned.ipa Payload
+          ls -lh EmbodiedTeleop-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EmbodiedTeleop-unsigned-ipa
+          path: EmbodiedTeleop-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore

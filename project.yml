@@ -1,0 +1,36 @@
+name: EmbodiedTeleop
+options:
+  bundleIdPrefix: com.embodied
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+targets:
+  EmbodiedTeleop:
+    type: application
+    platform: iOS
+    sources:
+      - path: EmbodiedTeleop
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.embodied.teleop
+        INFOPLIST_FILE: EmbodiedTeleop/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        PRODUCT_NAME: EmbodiedTeleop
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+schemes:
+  EmbodiedTeleop:
+    build:
+      targets:
+        EmbodiedTeleop: all
+    run:
+      config: Debug
+    archive:
+      config: Release
