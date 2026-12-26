@@ -97,7 +97,7 @@ precondition(TeleopMath.left(dx: .nan, dyUp: 0).magnitude == 0)
 precondition(TeleopMath.shapeLinear(.infinity) == 0)
 precondition(TeleopMath.attitude(dx: 0.08, dyUp: 0.08) == [0, 0, 0])
 precondition(TeleopMath.attitude(dx: 0.04, dyUp: 0.8)[2] == 0)
-precondition(TeleopMath.attitude(dx: -1, dyUp: 0) == [0, 0, -1])
+precondition(TeleopMath.attitude(dx: -1, dyUp: 0) == [0, 0, 1])
 precondition(TeleopMath.attitude(dx: 0, dyUp: 1) == [0, 1, 0])
 for degree in 0..<360 {
     let angle = Double(degree) * Double.pi / 180
@@ -134,7 +134,7 @@ for _ in 0..<100 {
     precondition(detents.update(x: 0.125) == nil)
 }
 precondition(detents.update(x: 1) == .edge)
-precondition(detents.update(x: 0.96) == nil)
+precondition(detents.update(x: 0.96) == .major)
 precondition(detents.update(x: 1) == nil)
 precondition(detents.update(x: 0.05) == .center)
 precondition(detents.end() == nil)
@@ -307,7 +307,7 @@ func checkComfortControls() {
     var stick = SmartStick()
     precondition(stick.pad(0.02, 0.8).direction[1] == 0)
     precondition(stick.pad(0.09, 0.8).direction[1] == 0)
-    precondition(stick.pad(0.18, 0.8).direction[1] > 0)
+    precondition(stick.pad(0.18, 0.8).direction[1] < 0)
     precondition(stick.pad(0.03, 0.04).magnitude == 0)
     for i in 0...100 {
         let t = Double(i) / 100
@@ -376,3 +376,57 @@ func checkComfortControls() {
 }
 checkComfortControls()
 print("Smart control and jog checks passed")
+
+
+func checkLiveShifts() {
+    var shift = AutoShift()
+    for i in 1...60 {
+        let before = shift.ratio
+        shift.advance(to: 3, dt: 1.0 / 30, seconds: 0.35)
+        precondition(shift.ratio >= before && shift.ratio <= 3)
+        if i == 1 { precondition(shift.ratio < 1.2) }
+    }
+    precondition(abs(shift.ratio - 3) < 1e-6)
+    shift.advance(to: 0.25, dt: 1.0 / 30, seconds: 0.35)
+    precondition(shift.ratio < 3 && shift.ratio > 2.5)
+    var fixed = ScaledMotion()
+    let point = SIMD3(0.06, -0.01, 0.0)
+    precondition(fixed.update(point, ratio: 1) == point)
+    precondition(fixed.update(point, ratio: 4) == point)
+    precondition(abs(fixed.update(point + SIMD3(0.01, 0, 0), ratio: 2).x - 0.08) < 1e-8)
+    var bounded = ScaledMotion()
+    let peak = bounded.update(SIMD3(0, 0, 2), ratio: 1, bound: 1.4)
+    precondition(abs(peak.z - 1.4) < 1e-9)
+    precondition(bounded.update(.zero, ratio: 1, bound: 1.4) == .zero)
+    var ruler = RulerDetents()
+    precondition(ruler.cross(0.3) == nil)
+    precondition(ruler.cross(0.4) == .tick)
+    precondition(ruler.cross(0.5) == .major)
+    precondition(ruler.cross(0.55) == nil)
+    precondition(ruler.cross(1.15) == .unity)
+    precondition(ruler.cross(0.9) == .unity)
+    let name = UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    var cfg = DriveSettings()
+    cfg.turn = 1.75
+    cfg.save(defaults)
+    precondition(DriveSettings.load(defaults).turn == 1.75)
+    cfg.turn = 9
+    cfg.save(defaults)
+    precondition(DriveSettings.load(defaults).turn == 1)
+    let v = DriveSettings.scaled([0.3, 0.4, 0], factor: 4, cap: 0.75)
+    precondition(abs(QuatMath.norm(v) - 0.75) < 1e-9)
+    precondition(cfg.linearCap(0.06) == 0.06 && cfg.angularCap(0.5) == 0.5)
+    var turn = AttitudeTrajectory(QuatMath.identity)
+    let phone = QuatMath.exp([0, 0, 0.2])
+    for i in 0..<150 {
+        let before = turn.output
+        turn.advance(phone: phone, reference: QuatMath.identity, base: QuatMath.identity, gain: 1,
+                     locks: 0, elapsed: 1.0 / 30, maxSpeed: 0.5, ratio: i < 75 ? 1 : 3)
+        precondition(QuatMath.norm(rotationError(turn.output, before)) <= 0.5 / 30 + 1e-8)
+        if i > 75 { precondition(QuatMath.norm(rotationError(turn.output, before)) < 1e-6) }
+    }
+}
+checkLiveShifts()
+print("Live shift checks passed")

@@ -68,6 +68,7 @@ struct SpatialControl {
     private let x: SIMD3<Double>
     private let speedLimit: Double
     private var adaptiveMotion = AdaptiveMotion()
+    private var scaled = ScaledMotion()
     var phoneSpeed: Double { adaptiveMotion.speed }
     private var travel = SIMD3<Double>.zero
     var positionGoal: [Double] {
@@ -105,7 +106,7 @@ struct SpatialControl {
     mutating func command(_ pose: CameraPose, actual: SIMD3<Double>, gain: Double,
                           elapsed: Double, locks: Int = 0, generatePose: Bool = false,
                           smart: Bool = false, adaptive: Bool = true, assist: Bool = true,
-                          angularSpeed: Double = 0, prediction: Double = 0) -> [Double]? {
+                          angularSpeed: Double = 0, prediction: Double = 0, ratio: Double = 1, cap: Double? = nil) -> [Double]? {
         let rawDelta = pose.position - camera.position
         guard magnitude(rawDelta) < 0.45 else { return nil }
         var delta = rawDelta
@@ -141,9 +142,10 @@ struct SpatialControl {
             target = value * gain
             for i in 0..<3 where locks & (1 << i) != 0 { target[i] = 0 }
         }
+        target = scaled.update(target, ratio: ratio)
         // Differentiate distinct AR frames only. Bound feed-forward before filtering
         // so a relocalization or a fast wrist flick cannot build up stored velocity.
-        let limit = min(speedLimit, 0.06)
+        let limit = min(speedLimit, cap ?? 0.06)
         let interval = pose.time - (previousTime ?? pose.time)
         if interval >= 0.008 && interval <= 0.10 {
             let raw = (target - previousTarget) / interval

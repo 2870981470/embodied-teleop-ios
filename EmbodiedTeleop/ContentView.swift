@@ -10,6 +10,7 @@ struct ContentView: View {
     @StateObject private var layout = LayoutStore()
     @Environment(\.scenePhase) private var scenePhase
     @State private var dragOrigins: [LayoutItem: CGSize] = [:]
+    @State private var speedPanel = false
     @State private var jogPanel = false
     @State private var page: TeleopPage = .control
 
@@ -31,6 +32,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { newPhase in
             vm.handleScenePhase(newPhase)
         }
+        .sheet(isPresented: $speedPanel) { SpeedPanel(vm: vm) }
         .sheet(isPresented: $jogPanel) { JogPanel(vm: vm) }
         .preferredColorScheme(.light)
         .statusBarHidden(true)
@@ -79,26 +81,34 @@ struct ContentView: View {
                 badge("机械臂", vm.fsm, color: fsmColor)
                 badge("遥操作", vm.teleopText, color: vm.teleopActive ? .green : muted)
                 Spacer(minLength: 2)
-                TextField("电脑 IP", text: $vm.host)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .keyboardType(.numbersAndPunctuation)
-                    .font(.system(size: 12, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                    .background(Color.white)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
-                    .frame(width: 106)
-                    .disabled(vm.connected || vm.teleopActive)
-                TextField("端口", text: $vm.port)
-                    .keyboardType(.numberPad)
-                    .font(.system(size: 12, design: .monospaced))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 5)
-                    .background(Color.white)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
-                    .frame(width: 42)
-                    .disabled(vm.connected || vm.teleopActive)
+                if vm.teleopActive {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(vm.lastError.isEmpty ? (vm.actionPreview.isEmpty ? vm.shiftReadout : vm.actionPreview) : vm.lastError)
+                            .foregroundColor(vm.lastError.isEmpty ? ink : orange)
+                        if !vm.metrics.isEmpty { Text(vm.metrics).foregroundColor(muted) }
+                    }.font(.system(size: 10, design: .monospaced)).lineLimit(1).minimumScaleFactor(0.62)
+                } else {
+                    TextField("电脑 IP", text: $vm.host)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .keyboardType(.numbersAndPunctuation)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
+                        .background(Color.white)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
+                        .frame(width: 106)
+                        .disabled(vm.connected || vm.teleopActive)
+                    TextField("端口", text: $vm.port)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 5)
+                        .background(Color.white)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
+                        .frame(width: 42)
+                        .disabled(vm.connected || vm.teleopActive)
+                }
                 Button(vm.connected ? "断开" : "连接") {
                     if vm.connected {
                         vm.disconnect()
@@ -121,7 +131,7 @@ struct ContentView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
                     .layoutPriority(1)
-                Text(vm.imuStatusText)
+                Text(!vm.teleopActive && !vm.lastError.isEmpty ? vm.lastError : vm.imuStatusText)
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(imuStatusColor)
                     .lineLimit(1)
@@ -486,8 +496,8 @@ struct ContentView: View {
     }
 
     private var vLinText: String {
-        let linear = QuatMath.norm(vm.vLinNorm) * 100
-        let angular = QuatMath.norm(vm.attitudeNorm) * 100
+        let linear = QuatMath.norm(vm.scaledLinear) * 100
+        let angular = QuatMath.norm(vm.scaledAngular) * 100
         return String(format: "平移 %.1f%%\n旋转 %.1f%%", linear, angular)
     }
 
@@ -515,7 +525,7 @@ struct ContentView: View {
                     }
                 }
             } label: {
-                Text("震感 · " + vm.hapticLevel.rawValue + " ▾")
+                Text("震感 ▾")
                     .font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 6)
                     .frame(minHeight: 26)
@@ -530,7 +540,7 @@ struct ContentView: View {
                     }
                 }
             } label: {
-                Text("动作 · " + vm.actionMode.title + " ▾")
+                Text(vm.actionMode.title + " ▾")
                     .font(.system(size: 11, weight: .bold))
                     .padding(.horizontal, 6)
                     .frame(minHeight: 26)
@@ -546,20 +556,13 @@ struct ContentView: View {
                         .font(.caption2).foregroundColor(orange)
                 }
             }
-            if vm.lastError.isEmpty {
-                Text(vm.metrics.isEmpty ? (vm.actionPreview.isEmpty ? "结束遥操作后可更换动作格式" : "XYZ  " + vm.actionPreview) : vm.actionPreview + " · " + vm.metrics)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(muted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-            }
-            if !vm.lastError.isEmpty {
-                Text(vm.lastError)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(Color(red: 0.71, green: 0.25, blue: 0.05))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.55)
-            }
+            Button("调速") { speedPanel = true }
+                .font(.caption.bold())
+                .disabled(vm.manualTouching || vm.imuSyncActive || layout.editing)
+            LiveRuler(vm: vm, rotation: false)
+                .disabled(layout.editing || (vm.imuSyncActive && !vm.spatialEnabled))
+            LiveRuler(vm: vm, rotation: true)
+                .disabled(layout.editing)
         }
         .frame(maxWidth: .infinity)
     }
@@ -661,5 +664,114 @@ private struct JogKey: View {
                 continuous = true
                 vm.beginJog(axis: axis, amount: amount, repeating: true)
             }
+    }
+}
+
+private struct LiveRuler: View {
+    @ObservedObject var vm: TeleopViewModel
+    let rotation: Bool
+    @State private var detents = RulerDetents()
+    @GestureState private var dragging = false
+    @Environment(\.isEnabled) private var enabled
+    private var value: Double { rotation ? vm.drive.turn : vm.drive.travel }
+    private var tint: Color { rotation ? .indigo : .teal }
+
+    private func change(_ raw: Double) {
+        let v = min(vm.drive.high, max(vm.drive.low, raw))
+        let rounded = abs(v - 1) < 0.034 ? 1 : (v * 20).rounded() / 20
+        if let cue = detents.cross(rounded) { vm.rulerCue(cue) }
+        if rounded != value { vm.setRatio(rounded, rotation: rotation) }
+    }
+
+    var body: some View {
+        let lo = vm.drive.low
+        let hi = vm.drive.high
+        HStack(spacing: 4) {
+            VStack(spacing: 0) {
+                Text((rotation ? "姿态" : "平移") + (vm.atSpeedLimit(rotation: rotation) ? " 满" : ""))
+                    .foregroundColor(vm.atSpeedLimit(rotation: rotation) ? .orange : tint)
+                Text(String(format: "%.2f×", value)).monospacedDigit()
+            }.font(.system(size: 11, weight: .bold)).foregroundColor(tint).frame(width: 40)
+            GeometryReader { geo in
+                let width = max(1, geo.size.width - 16)
+                let x = 8 + width * CGFloat((value - lo) / (hi - lo))
+                ZStack(alignment: .topLeading) {
+                    Capsule().fill(tint.opacity(0.14)).frame(width: width, height: 4).offset(x: 8, y: 20)
+                    Capsule().fill(tint).frame(width: x - 8, height: 4).offset(x: 8, y: 20)
+                    Canvas { context, _ in
+                        for i in Int(ceil(lo * 10))...Int(floor(hi * 10)) {
+                            let px = 8 + width * CGFloat((Double(i) / 10 - lo) / (hi - lo))
+                            let h: CGFloat = i == 10 ? 15 : (i % 5 == 0 ? 11 : 6)
+                            let line = CGRect(x: px - 0.75, y: 18 - h, width: i == 10 ? 2.5 : 1.5, height: h)
+                            context.fill(Path(line), with: .color(i == 10 ? .orange : tint.opacity(0.7)))
+                        }
+                    }
+                    Circle().fill(tint).frame(width: 16, height: 16)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                        .scaleEffect(dragging ? 1.23 : 1).position(x: x, y: 22)
+                    HStack {
+                        Text(String(format: "%.2f", lo))
+                        Spacer()
+                        Text(String(format: "%.2f", hi))
+                    }.font(.system(size: 9, weight: .medium)).foregroundColor(.secondary).offset(y: 30)
+                }
+                .frame(width: geo.size.width, height: 44)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).updating($dragging) { _, flag, _ in flag = true }
+                    .onChanged { event in
+                        guard enabled else { return }
+                        _ = detents.cross(value)
+                        change(lo + Double((event.location.x - 8) / width) * (hi - lo))
+                    })
+                .onChange(of: dragging) { if !$0 { detents = RulerDetents() } }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
+        .opacity(enabled ? 1 : 0.4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(rotation ? "姿态倍率" : "平移倍率")
+        .accessibilityValue(String(format: "%.2f 倍", value))
+        .accessibilityAdjustableAction { direction in
+            change(value + (direction == .increment ? 0.1 : -0.1))
+        }
+    }
+}
+
+private struct SpeedPanel: View {
+    @ObservedObject var vm: TeleopViewModel
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("两条刻度尺共用的倍率范围") {
+                    row("最低倍率", Binding(get: { vm.drive.low }, set: { vm.changeRange(low: $0, high: vm.drive.high) }), 0.1...0.9, 0.05, "%.2f×")
+                    row("最高倍率", Binding(get: { vm.drive.high }, set: { vm.changeRange(low: vm.drive.low, high: $0) }), 1.1...4, 0.05, "%.2f×")
+                    row("换挡过渡", $vm.drive.shiftSeconds, 0.15...1, 0.05, "%.2f 秒")
+                    Text("操作中可拖底栏调整平移和姿态。1× 为原档响应，倍率只作用于后续移动。微动步长独立。").font(.caption)
+                }
+                Section("手机连续控制速度上限") {
+                    Text(vm.shiftReadout)
+                    row("平移", $vm.drive.linearMM, 5...500, 5, "%.0f mm/s")
+                    row("姿态", $vm.drive.angularDeg, 3...69, 1, "%.0f°/s")
+                    if vm.teleopActive {
+                        Text(String(format: "本次有效上限 %.0f mm/s · %.1f°/s", vm.linearCeiling * 1000, vm.angularCeiling * 180 / .pi))
+                    }
+                    Text("取手机与 PC 限制中较低的值。到达上限后，提高倍率会更早达到满速。").font(.caption)
+                }
+                Button("平移和姿态回到 1×") { vm.drive.travel = 1; vm.drive.turn = 1 }
+                Button("恢复调速默认值") { vm.drive = DriveSettings() }
+            }
+            .navigationTitle("调速 · 自动保存")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() } }
+        }
+    }
+    private func row(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+                     _ step: Double, _ format: String) -> some View {
+        HStack {
+            Text(label).frame(width: 86, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+            Text(String(format: format, value.wrappedValue)).monospacedDigit().frame(width: 102, alignment: .trailing)
+        }
     }
 }

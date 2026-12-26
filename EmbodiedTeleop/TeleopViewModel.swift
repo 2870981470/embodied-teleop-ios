@@ -54,6 +54,57 @@ final class TeleopViewModel: ObservableObject {
     @Published var intentAssist = true
     @Published var latencyAssist = false
     @Published var sensitivity = 1.0
+    @Published var drive = DriveSettings.load() {
+        didSet { drive.save() }
+    }
+    private var travelShift = AutoShift()
+    private var turnShift = AutoShift()
+    private var shiftTick = 0.0
+    private var serverLinear = 0.0
+    private var serverAngular = 0.0
+    func atSpeedLimit(rotation: Bool) -> Bool {
+        guard teleopActive else { return false }
+        if imuSyncActive {
+            if rotation { return trajectory.speed >= angularCeiling * 0.98 }
+            guard let spatial = spatial else { return false }
+            return simd_length(spatial.velocity) >= linearCeiling * 0.98
+        }
+        return rotation ? QuatMath.norm(scaledAngular) >= angularFraction * 0.999 :
+            QuatMath.norm(scaledLinear) >= linearFraction * 0.999
+    }
+    var shiftReadout: String {
+        guard teleopActive, serverLinear > 0, serverAngular > 0 else { return "连接并开始遥操作后显示 PC 限速" }
+        return String(format: "PC 上限 %.0f mm/s · %.1f°/s", serverLinear * 1000, serverAngular * 180 / .pi)
+    }
+    var linearCeiling: Double { drive.linearCap(serverLinear > 0 ? serverLinear : linearLimit) }
+    var angularCeiling: Double { drive.angularCap(serverAngular > 0 ? serverAngular : 1.2) }
+    private var linearFraction: Double { serverLinear > 0 ? linearCeiling / serverLinear : 1 }
+    private var angularFraction: Double { serverAngular > 0 ? angularCeiling / serverAngular : 1 }
+    var scaledLinear: [Double] {
+        DriveSettings.scaled(vLinNorm, factor: travelShift.ratio, cap: linearFraction)
+    }
+    var scaledAngular: [Double] {
+        DriveSettings.scaled(attitudeNorm, factor: turnShift.ratio, cap: angularFraction)
+    }
+    func rulerCue(_ cue: TouchCue) {
+        haptics.play(cue)
+        if imuSyncActive && hapticLevel != .off && cue != .tick {
+            quietUntil = max(quietUntil, now + 0.045)
+        }
+    }
+    func setRatio(_ value: Double, rotation: Bool) {
+        let target = min(drive.high, max(drive.low, value))
+        if rotation { drive.turn = target }
+        else { drive.travel = target }
+    }
+    func changeRange(low: Double, high: Double) {
+        var update = drive
+        update.low = low
+        update.high = high
+        update.turn = min(high, max(low, update.turn))
+        update.travel = min(high, max(low, update.travel))
+        drive = update
+    }
     @Published var freezeTranslation = false
     @Published var freezeRotation = false
     private var xyStick = SmartStick()
@@ -177,7 +228,11 @@ final class TeleopViewModel: ObservableObject {
     @Published private(set) var spatialEnabled = false
     @Published private(set) var trackingStatus = ""
     var fastTranslation: Bool { followGear == .fast }
-    @Published var translationGain = 0.5
+    @Published var translationGain: Double = [0.25, 0.5, 1.0].first(where: {
+        $0 == UserDefaults.standard.double(forKey: "translationGain")
+    }) ?? 0.5 {
+        didSet { UserDefaults.standard.set(translationGain, forKey: "translationGain") }
+    }
     @Published var translationLocks = 0
     private var beginPending = false
     var trackingErrorMM: Double { (spatial?.errorMeters ?? 0) * 1000 }
@@ -356,8 +411,10 @@ final class TeleopViewModel: ObservableObject {
         var frame: [String: Any] = ["phone_mono": now, "control_hz": controlHz,
             "source": jogging ? "jog" : (imuSyncActive ? (spatialEnabled ? "6d" : "imu") : "manual"),
             "gear": (imuSyncActive ? followGear : manualGear).rawValue,
-            "stick_raw": rawPad + [rightRaw, rollRaw], "linear_intent": vLinNorm,
-            "angular_intent": attitudeNorm, "actual_gripper": gripperValue]
+            "stick_raw": rawPad + [rightRaw, rollRaw], "linear_intent": scaledLinear,
+            "angular_intent": scaledAngular, "actual_gripper": gripperValue]
+        frame["travel_ratio"] = travelShift.ratio
+        frame["turn_ratio"] = turnShift.ratio
         if let step = jog {
             frame["jog_goal"] = step.goal.position + step.goal.quaternion
         }
@@ -596,7 +653,7 @@ final class TeleopViewModel: ObservableObject {
         let lock = position == nil && QuatMath.norm(linear) < 1e-9
         guard var fields = engine?.generate(mode: actionMode, time: now, actual: actual,
                 linear: linear, angular: angular, orientation: q, position: position,
-                gripper: grip, lockXYZ: lock, smooth: manualGear == .smart) else {
+                gripper: grip, lockXYZ: lock, smooth: manualGear == .smart, angularCap: angularCeiling) else {
             pauseAction(engine?.interruption ?? "动作未就绪")
             return
         }
@@ -733,6 +790,8 @@ final class TeleopViewModel: ObservableObject {
         jogging = false
         previousTick = 0
         metrics = ""
+        serverLinear = 0
+        serverAngular = 0
         engine = nil
         actionPreview = ""
         UIApplication.shared.isIdleTimerDisabled = false
@@ -830,6 +889,8 @@ final class TeleopViewModel: ObservableObject {
         jogging = false
         previousTick = 0
         metrics = ""
+        serverLinear = 0
+        serverAngular = 0
         engine = nil
         actionPreview = ""
         UIApplication.shared.isIdleTimerDisabled = false
@@ -861,6 +922,10 @@ final class TeleopViewModel: ObservableObject {
         seq += 1
         lastSentSeq = seq
         let tickTime = now
+        let elapsed = max(0, tickTime - shiftTick)
+        shiftTick = tickTime
+        travelShift.advance(to: drive.travel, dt: elapsed, seconds: drive.shiftSeconds)
+        turnShift.advance(to: drive.turn, dt: elapsed, seconds: drive.shiftSeconds)
         if !urgent {
             if previousTick > 0 && tickTime > previousTick {
                 let hz = min(60, 1 / (tickTime - previousTick))
@@ -887,7 +952,7 @@ final class TeleopViewModel: ObservableObject {
             "ts_ms": Int(Date().timeIntervalSince1970 * 1000.0),
             "deadman": true,
             "frame": "base",
-            "v_lin_norm": vLinNorm
+            "v_lin_norm": scaledLinear
         ]
         if imuSyncActive {
             let tick = now
@@ -931,7 +996,8 @@ final class TeleopViewModel: ObservableObject {
                     guard let v = spatial?.command(pose, actual: actual, gain: translationGain * followFactor,
                                                    elapsed: tick - lastTick, locks: translationLocks, generatePose: poseOutput,
                                                    smart: smartFollow, adaptive: adaptiveGain, assist: intentAssist,
-                                                   angularSpeed: QuatMath.norm(sample.rotationRate), prediction: prediction) else {
+                                                   angularSpeed: QuatMath.norm(sample.rotationRate), prediction: prediction,
+                                                   ratio: travelShift.ratio, cap: linearCeiling) else {
                         if direct { pauseAction("移动幅度或跟随误差过大") }
                         else { stopSpatial("移动幅度或跟随误差过大，请重新校准") }
                         return
@@ -946,11 +1012,12 @@ final class TeleopViewModel: ObservableObject {
             if !clutch && tick >= max(tapUntil, quietUntil) && lastTick > 0 {
                 trajectory.advance(phone: sample.filtered, reference: phone, base: base,
                                    gain: gain * followFactor, locks: locks, elapsed: tick - lastTick,
-                                   maxSpeed: engine?.limits.angular ?? 1.2,
+                                   maxSpeed: angularCeiling,
                                    maxAccel: engine?.limits.angularAcceleration ?? 6,
                                    measured: direct ? eeQuatBase : nil,
                                    smart: smartFollow, adaptive: adaptiveGain, assist: intentAssist,
-                                   translationSpeed: spatial?.phoneSpeed ?? 0, prediction: prediction)
+                                   translationSpeed: spatial?.phoneSpeed ?? 0, prediction: prediction,
+                                   ratio: turnShift.ratio)
             }
             lastTick = tick
             let qTarget = trajectory.output
@@ -958,7 +1025,7 @@ final class TeleopViewModel: ObservableObject {
             payload["ori_mode"] = "imu"
             payload["q_target"] = qTarget
         } else {
-            payload["v_ang_norm"] = attitudeNorm
+            payload["v_ang_norm"] = scaledAngular
             payload["ori_mode"] = "manual"
         }
         emitControl(payload, urgent: urgent)
@@ -1513,6 +1580,12 @@ final class TeleopViewModel: ObservableObject {
                         engine = ActionEngine(limits: limits)
                         linearLimit = limits.linear
                     }
+                    let profile = msg["config"] as? [String: Any]
+                    serverLinear = doubleValue(profile?["v_max"]) ?? 0
+                    serverAngular = doubleValue(profile?["w_max"]) ?? 0
+                    travelShift = AutoShift(drive.travel)
+                    turnShift = AutoShift(drive.turn)
+                    shiftTick = now
                     clearInputs()
                     teleopActive = true
                     teleopText = "遥操作中"

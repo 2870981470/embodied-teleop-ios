@@ -87,7 +87,7 @@ struct ActionEngine {
     // change the meaning of the next one, and resends do not integrate twice.
     mutating func generate(mode: ActionMode, time: Double, actual: EndEffectorPose,
                            linear: [Double], angular: [Double], orientation: [Double]?,
-                           position: [Double]?, gripper: Double, lockXYZ: Bool, smooth: Bool = false) -> [String: Any]? {
+                           position: [Double]?, gripper: Double, lockXYZ: Bool, smooth: Bool = false, angularCap: Double? = nil) -> [String: Any]? {
         let elapsed = time - (lastTime ?? time)
         interruption = "控制帧间隔过长"
         guard elapsed >= 0, elapsed < 0.12 else { return nil }
@@ -161,7 +161,7 @@ struct ActionEngine {
         case .twist:
             if orientation != nil {
                 velocity = bounded(input.map { $0 * limits.linear }, limits.linear)
-                omega = slew(omega, bounded(dr.map { $0 * 8 }, limits.angular),
+                omega = slew(omega, bounded(dr.map { $0 * 12 }, min(limits.angular, angularCap ?? limits.angular)),
                              dt * limits.angularAcceleration)
             }
             fields["linear"] = velocity

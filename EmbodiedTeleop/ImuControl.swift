@@ -56,15 +56,17 @@ final class MotionFilter {
 struct AttitudeTrajectory {
     private(set) var output: [Double]
     private var adaptiveMotion = AdaptiveMotion()
+    private var scaled = ScaledMotion()
     private var velocity = [0.0, 0.0, 0.0]
     init(_ start: [Double]) { output = Q.normalize(start) }
 
+    var speed: Double { Q.norm(velocity) }
     mutating func hold() { velocity = [0, 0, 0] }
 
     mutating func advance(phone: [Double], reference: [Double], base: [Double],
                           gain: Double, locks: Int, elapsed: Double, maxSpeed: Double = 1.2, maxAccel: Double = 6, measured: [Double]? = nil,
                           smart: Bool = false, adaptive: Bool = true, assist: Bool = true,
-                          translationSpeed: Double = 0, prediction: Double = 0) {
+                          translationSpeed: Double = 0, prediction: Double = 0, ratio: Double = 1) {
         let dt = min(max(elapsed, 0), 0.04)
         let delta = Q.imuBaseDeltaQuat(qPhone0: reference, qPhoneCur: phone)
         var rv = Q.rotVec(delta)
@@ -75,7 +77,8 @@ struct AttitudeTrajectory {
             rv = [v.x, v.y, v.z]
         }
         for i in 0..<3 { rv[i] = locks & (1 << i) == 0 ? rv[i] * gain : 0 }
-        let target = Q.mul(Q.exp(limited(rv, 1.4)), base)
+        let adjusted = scaled.update(SIMD3(rv[0], rv[1], rv[2]), ratio: ratio, bound: 1.4)
+        let target = Q.mul(Q.exp([adjusted.x, adjusted.y, adjusted.z]), base)
         let error = rotationError(target, output)
         let distance = Q.norm(error)
         let accel = min(6.0, maxAccel)

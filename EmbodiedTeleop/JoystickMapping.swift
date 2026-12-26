@@ -7,7 +7,8 @@ enum ManualGear: String, CaseIterable {
 
 /// 标准档平移映射与 PC 端 app/teleop/weights.py 保持一致。
 ///
-/// - 左盘：XY 平面连续映射，上 = +X，下 = -X，左 = -Y，右 = +Y，
+/// - 左盘：XY 平面连续映射（与腕部相机画面一致），上 = +X，下 = -X，
+///   左 = +Y，右 = -Y；
 ///   任意方向都同时给出 X/Y 分量，支持任意象限组合；
 /// - 单轴保护区：距离 ±X / ±Y 轴中心 ±5° 内只输出该单轴（另一轴严格为 0），
 ///   5°~10° 平滑过渡到正常组合，避免想走单轴时带出另一轴；
@@ -30,13 +31,13 @@ enum TeleopMath {
         return [v[0] / n, v[1] / n, v[2] / n]
     }
 
-    /// 象限卡心方向：0=+X，1=右(+Y)，2=-X，3=左(-Y)。
+    /// 象限卡心方向：0=+X，1=右(-Y)，2=-X，3=左(+Y)。
     private static func pureAxisDir(_ quadrant: Int) -> [Double] {
         switch quadrant {
         case 0: return [1.0, 0.0, 0.0]
-        case 1: return [0.0, 1.0, 0.0]
+        case 1: return [0.0, -1.0, 0.0]
         case 2: return [-1.0, 0.0, 0.0]
-        default: return [0.0, -1.0, 0.0]
+        default: return [0.0, 1.0, 0.0]
         }
     }
 
@@ -54,8 +55,9 @@ enum TeleopMath {
         let m = pow(min(max((r - r0) / (R - r0), 0.0), 1.0), exponent)
         let ux = dx / r
         let uy = dyUp / r
-        // 第一人称（±Y 对调后）：上 = +X，下 = -X，右 = +Y，左 = -Y
-        let natural = [uy, ux, 0.0]
+        // 与腕部相机画面对应（base 系 X 前、Y 左、Z 上）：
+        // 上 = +X，下 = -X，右 = -Y，左 = +Y
+        let natural = [uy, -ux, 0.0]
         var phi = atan2(dx, dyUp) // 从 12 点顺时针
         if phi < 0 { phi += 2.0 * .pi }
 

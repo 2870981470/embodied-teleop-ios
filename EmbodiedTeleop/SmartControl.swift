@@ -22,7 +22,8 @@ struct SmartStick {
         var pad = TeleopMath.left(dx: x, dyUp: y)
         pad.magnitude = min(1, (radius - zone) / (1 - zone))
         if snapped {
-            pad.direction = abs(x) > abs(y) ? [0, x > 0 ? 1 : -1, 0] : [y > 0 ? 1 : -1, 0, 0]
+            // 与腕部相机画面对应：右 = -Y，左 = +Y。
+            pad.direction = abs(x) > abs(y) ? [0, x > 0 ? -1 : 1, 0] : [y > 0 ? 1 : -1, 0, 0]
         }
         return pad
     }
@@ -49,14 +50,16 @@ struct AdaptiveMotion {
         raw = sample
         speed = sqrt(derivative.x * derivative.x + derivative.y * derivative.y + derivative.z * derivative.z)
         let rate = angular ? speed / 5 : speed
-        filtered += (sample - filtered) * alpha(min(22, 3.5 + 90 * rate))
+        // CoreMotion has already filtered the orientation at sensor rate.
+        filtered += (sample - filtered) * alpha(angular ? min(28, 12 + 100 * rate) : min(22, 3.5 + 90 * rate))
         let delta = filtered - accepted
         let length = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)
         let other = angular ? otherSpeed : otherSpeed / 5
         suppressed = assist && other > (suppressed ? 0.025 : 0.045) && rate < other * (suppressed ? 0.38 : 0.22)
         let weight = suppressed ? ramp(rate / max(other, 0.001), 0.08, 0.38) : 1
         let multiplier = 0.2 + 0.8 * ramp(rate, 0.006, 0.095) + 0.2 * ramp(rate, 0.095, 0.22)
-        gain = weight * (adaptive ? multiplier : 1)
+        let angularGain = 0.75 + 0.25 * ramp(speed, 0.02, 0.25) + 0.15 * ramp(speed, 0.3, 0.9)
+        gain = weight * (adaptive ? (angular ? angularGain : multiplier) : 1)
         guard length >= (angular ? 0.001 : 0.00035) else { return integral }
         accepted = filtered
         integral += delta * gain
@@ -111,5 +114,79 @@ struct JogStep {
     func reached(_ actual: EndEffectorPose) -> Bool {
         let dp = zip(goal.position, actual.position).map { $0.0 - $0.1 }
         return QuatMath.norm(dp) < 0.0002 && QuatMath.norm(rotationError(goal.quaternion, actual.quaternion)) < 0.003
+    }
+}
+
+// The operator sets the range, the robot still supplies the physical ceiling.
+struct DriveSettings: Codable {
+    var low = 0.25
+    var high = 2.0
+    var travel = 1.0
+    var turn = 1.0
+    var shiftSeconds = 0.35
+    var linearMM = 500.0
+    var angularDeg = 69.0
+    static let key = "teleop.drive.v1"
+
+    static func load(_ defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key),
+              let s = try? JSONDecoder().decode(Self.self, from: data),
+              (0.1...0.9).contains(s.low), (1.1...4).contains(s.high),
+              (s.low...s.high).contains(s.travel), (s.low...s.high).contains(s.turn),
+              (0.15...1).contains(s.shiftSeconds), (5...500).contains(s.linearMM),
+              (3...69).contains(s.angularDeg) else { return Self() }
+        return s
+    }
+
+    func save(_ defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.key) }
+    }
+    func linearCap(_ limit: Double) -> Double { min(limit, linearMM / 1000) }
+    func angularCap(_ limit: Double) -> Double { min(1.2, limit, angularDeg * .pi / 180) }
+    static func scaled(_ v: [Double], factor: Double, cap: Double) -> [Double] {
+        let k = min(factor, cap / max(1e-9, QuatMath.norm(v)))
+        return v.map { $0 * k }
+    }
+}
+
+// Two cascaded low-pass stages keep both the ratio and its rate continuous.
+struct AutoShift {
+    private var intermediate: Double
+    private(set) var ratio: Double
+    init(_ start: Double = 1) { intermediate = start; ratio = start }
+    mutating func advance(to target: Double, dt: Double, seconds: Double) {
+        guard target.isFinite, dt > 0, seconds > 0 else { return }
+        let x = 4.75 * min(dt, 0.04) / seconds
+        let decay = exp(-x)
+        ratio = target + (ratio - target + (intermediate - target) * x) * decay
+        intermediate = target + (intermediate - target) * decay
+    }
+}
+
+// A ratio change never rescales the travelled distance or the existing attitude.
+struct ScaledMotion {
+    private var previous = SIMD3<Double>.zero
+    private var goal = SIMD3<Double>.zero
+    mutating func update(_ value: SIMD3<Double>, ratio: Double, bound: Double? = nil) -> SIMD3<Double> {
+        goal += (value - previous) * ratio
+        previous = value
+        if let bound = bound {
+            let n = sqrt(goal.x * goal.x + goal.y * goal.y + goal.z * goal.z)
+            if n > bound { return goal * (bound / n) }
+        }
+        return goal
+    }
+}
+
+struct RulerDetents {
+    private var tick: Int?
+    mutating func cross(_ value: Double) -> TouchCue? {
+        let next = Int((value * 10).rounded())
+        guard let old = tick else { tick = next; return nil }
+        guard abs(value * 10 - Double(old)) >= 0.6, old != next else { return nil }
+        tick = next
+        let range = next > old ? (old + 1)...next : next...(old - 1)
+        if range.contains(10) { return .unity }
+        return range.contains(where: { $0 % 5 == 0 }) ? .major : .tick
     }
 }

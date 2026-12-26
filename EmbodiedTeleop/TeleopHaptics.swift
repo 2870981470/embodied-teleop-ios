@@ -5,7 +5,7 @@ enum HapticLevel: String, CaseIterable {
 }
 
 enum StickID { case xy, z, attitude, roll }
-enum TouchCue { case contact, travel, axis, edge, center, mode, success, warning }
+enum TouchCue { case contact, travel, axis, edge, center, mode, success, warning, tick, major, unity }
 
 // Latch each threshold until the finger has moved clear of it.
 struct StickDetents {
@@ -13,6 +13,7 @@ struct StickDetents {
     private var moving = false
     private var atEdge = false
     private var aligned = false
+    private var ruler = RulerDetents()
 
     mutating func update(x: Double, y: Double? = nil) -> TouchCue? {
         guard x.isFinite, (y ?? 0).isFinite else { return nil }
@@ -31,11 +32,12 @@ struct StickDetents {
             if angle <= TeleopMath.axisGuardDeg { aligned = true }
             if angle > TeleopMath.axisGuardDeg + 3 { aligned = false }
         } else if r < 0.18 { aligned = false }
+        let notch = y == nil ? ruler.cross(x + 1) : nil
         if atEdge && !wasAtEdge { return .edge }
         if first { return .contact }
         if previous != moving { return moving ? .travel : .center }
         if aligned && !wasAligned { return .axis }
-        return nil
+        return moving ? notch : nil
     }
 
     mutating func end() -> TouchCue? {
@@ -78,7 +80,8 @@ final class TeleopHaptics {
             guard now - lastWarning >= 0.8 else { return }
             lastWarning = now
         } else {
-            guard now - lastPulse >= 0.055 else { return }
+            let gap = cue == .unity ? 0.015 : (cue == .major ? 0.030 : 0.055)
+            guard now - lastPulse >= gap else { return }
         }
         lastPulse = now
         if (cue == .success || cue == .warning) && level == .normal {
@@ -87,6 +90,9 @@ final class TeleopHaptics {
         }
         let strength: CGFloat
         switch cue {
+        case .tick: strength = 0.48
+        case .major: strength = 0.83
+        case .unity: strength = 1
         case .contact: strength = 0.38
         case .axis, .travel: strength = 0.5
         case .center, .mode: strength = 0.68
@@ -97,7 +103,7 @@ final class TeleopHaptics {
         switch level {
         case .off: return
         case .soft: generator = light
-        case .normal: generator = strength > 0.7 ? medium : light
+        case .normal: generator = cue == .unity ? heavy : (strength > 0.7 ? medium : light)
         case .strong: generator = strength > 0.7 ? heavy : medium
         }
         let gain: CGFloat = level == .soft ? 0.55 : (level == .strong ? 1.35 : 1)

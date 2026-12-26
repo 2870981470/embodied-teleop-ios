@@ -82,21 +82,27 @@ final class TeleopClient: NSObject, URLSessionWebSocketDelegate {
 
     private func receiveLoop(task t: URLSessionWebSocketTask) {
         t.receive { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self = self, self.task === t else { return }
-                switch result {
-                case .failure(let error):
+            guard let self = self else { return }
+            switch result {
+            case .failure(let error):
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.task === t else { return }
                     self.disconnect()
                     self.onClose?()
                     self.onError?("连接断开: \(error.localizedDescription)")
-                case .success(let message):
-                    if case .string(let text) = message,
-                       let data = text.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                }
+            case .success(let message):
+                // 只有文本状态帧才切主线程解析回调；相机二进制帧直接丢弃并立刻继续收包，
+                // 不再把视频帧塞进主队列，避免拖慢 teleop 状态刷新导致 200ms 回读超时。
+                if case .string(let text) = message,
+                   let data = text.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.task === t else { return }
                         self.onMessage?(obj)
                     }
-                    if self.task === t { self.receiveLoop(task: t) }
                 }
+                self.receiveLoop(task: t)
             }
         }
     }

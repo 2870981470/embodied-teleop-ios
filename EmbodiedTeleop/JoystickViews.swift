@@ -86,7 +86,7 @@ struct JoystickPad: View {
     }
 }
 
-/// 左盘 XY 平面四向标识：上 +X、下 −X、左 −Y、右 +Y（第一人称）。
+/// 左盘 XY 平面四向标识：上 +X、下 −X、左 +Y、右 −Y（第一人称）。
 struct PlanarAxisOverlay: View {
     var body: some View {
         GeometryReader { geo in
@@ -97,8 +97,8 @@ struct PlanarAxisOverlay: View {
             let labels: [(String, CGPoint)] = [
                 ("+X", CGPoint(x: c.x, y: c.y - labelR)),
                 ("−X", CGPoint(x: c.x, y: c.y + labelR)),
-                ("−Y", CGPoint(x: c.x - labelR, y: c.y)),
-                ("+Y", CGPoint(x: c.x + labelR, y: c.y))
+                ("+Y", CGPoint(x: c.x - labelR, y: c.y)),
+                ("−Y", CGPoint(x: c.x + labelR, y: c.y))
             ]
             ZStack {
                 Path { p in
@@ -203,6 +203,12 @@ struct VerticalStickPad: View {
                 Rectangle()
                     .fill(Color(red: 0.87, green: 0.90, blue: 0.94))
                     .frame(width: 2, height: max(height - 28, 8))
+                ForEach(-10...10, id: \.self) { i in
+                    Rectangle()
+                        .fill(accent.opacity(i == 0 ? 0.85 : 0.43))
+                        .frame(width: width * (i % 5 == 0 ? 0.78 : 0.36), height: i == 0 ? 2 : 1)
+                        .offset(y: CGFloat(i) * height * 0.04)
+                }
                 RoundedRectangle(cornerRadius: 6)
                     .fill(accent.opacity(0.90))
                     .frame(width: width * 0.56, height: max(height * 0.18, 18))
@@ -267,6 +273,12 @@ struct CenteredSlider: View {
                 Capsule()
                     .fill(Color(red: 0.94, green: 0.89, blue: 0.82))
                     .frame(width: width, height: 8)
+                ForEach(-10...10, id: \.self) { i in
+                    Rectangle()
+                        .fill(accent.opacity(i == 0 ? 0.85 : 0.45))
+                        .frame(width: i == 0 ? 2 : 1, height: i % 5 == 0 ? 20 : 11)
+                        .offset(x: CGFloat(i) * (width / 2 - 10) / 10)
+                }
                 Circle()
                     .fill(isEnabled ? accent : Color(red: 0.62, green: 0.66, blue: 0.72))
                     .frame(width: 20, height: 20)
